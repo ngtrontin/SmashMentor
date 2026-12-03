@@ -1,0 +1,21 @@
+{
+  "input_features": "pose_only",
+  "pose_frames": 21,
+  "pose_features": 51,
+  "keypoints": 17,
+  "values_per_keypoint": [
+    "x",
+    "y",
+    "confidence"
+  ],
+  "normalization_method": "z_score",
+  "missing_keypoint_policy": "x_and_y_set_to_zero_when_confidence_is_zero",
+  "confidence_normalization": "none",
+  "statistics_source": "training_split_only",
+  "pose_normalization": {
+    "mean_x": 0.490328848361969,
+    "std_x": 0.2330365926027298,
+    "mean_y": 0.37218722701072693,
+    "std_y": 0.26026326417922974
+  }
+}

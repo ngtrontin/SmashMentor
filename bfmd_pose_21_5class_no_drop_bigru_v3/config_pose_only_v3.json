@@ -1,0 +1,43 @@
+{
+  "model_name": "bfmd_pose_21_5class_no_drop_bigru_v3",
+  "dataset_name": "bfmd_pose_21_5class_no_drop",
+  "input_features": "pose_only",
+  "drop_removed": true,
+  "seed": 42,
+  "batch_size": 32,
+  "epochs": 100,
+  "learning_rate": 0.0003,
+  "pose_frames": 21,
+  "pose_features": 51,
+  "num_classes": 5,
+  "class_names": [
+    "smash",
+    "drive",
+    "net_shot",
+    "lift",
+    "block"
+  ],
+  "class_to_id": {
+    "smash": 0,
+    "drive": 1,
+    "net_shot": 2,
+    "lift": 3,
+    "block": 4
+  },
+  "pose_normalization": {
+    "mean_x": 0.490328848361969,
+    "std_x": 0.2330365926027298,
+    "mean_y": 0.37218722701072693,
+    "std_y": 0.26026326417922974
+  },
+  "normalization_file": "normalization.json",
+  "architecture": {
+    "pose_dense_units": [
+      128,
+      64
+    ],
+    "pose_bigru_units": 96,
+    "l2": 1e-05,
+    "clipnorm": 1.0
+  }
+}

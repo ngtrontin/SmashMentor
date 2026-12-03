@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmashVision Dashboard</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{font-family:Arial,sans-serif;background:#0d1420;color:#edf2f7;margin:0;padding:22px}main{max-width:1180px;margin:auto}.top{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}.sub{color:#9fb0c3;font-size:14px}button{border:0;border-radius:9px;padding:12px 20px;font-weight:700;cursor:pointer;margin:5px 7px 5px 0}.start{background:#16a34a;color:white}.stop{background:#dc2626;color:white}.secondary{background:#334155;color:white}.grid{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(280px,1fr);gap:16px}.panel{background:#172334;border:1px solid #30445c;border-radius:13px;padding:17px;margin-top:16px}.statusline{font-weight:700;font-size:20px;margin:8px 0 14px}.screen{min-height:360px;background:#080d14;border:1px solid #34465d;border-radius:10px;display:flex;align-items:center;justify-content:center;overflow:hidden}.screen img{width:100%;height:auto;max-height:72vh;object-fit:contain;display:none;cursor:crosshair}.processing{display:none;text-align:center;padding:36px}.spinner{width:48px;height:48px;border:5px solid #40536b;border-top-color:#38bdf8;border-radius:50%;animation:spin 1s linear infinite;margin:0 auto 18px}@keyframes spin{to{transform:rotate(360deg)}}.muted{color:#9fb0c3;font-size:14px}.stat{padding:10px 0;border-bottom:1px solid #2b3b50;display:flex;justify-content:space-between;gap:10px}.stat span:last-child{font-weight:700;text-align:right}.hit{white-space:pre-wrap;overflow-wrap:anywhere;background:#0f1a29;border-radius:9px;padding:12px;font-size:13px}.progress{height:10px;background:#30445c;border-radius:10px;overflow:hidden}.bar{height:100%;width:0;background:#38bdf8;transition:width .2s}.warning{color:#fbbf24}.good{color:#4ade80}.bad{color:#f87171}.hidden{display:none!important}@media(max-width:850px){.grid{grid-template-columns:1fr}.screen{min-height:240px}}
+</style>
+</head>
+<body><main>
+<div class="top"><div><h1 style="margin:0 0 7px">SmashVision</h1><div class="sub">Raspberry Pi recorder · Windows AI analysis server</div></div>
+<div><button id="startBtn" class="start" onclick="startSession()">START RECORDING</button><button id="stopBtn" class="stop" onclick="stopSession()" disabled>STOP & UPLOAD</button><button id="skipBtn" class="secondary hidden" onclick="skipFrame()">NO PLAYER VISIBLE — NEXT FRAME</button></div></div>
+<div class="grid">
+<section class="panel"><h3 id="screenTitle">Session monitor</h3>
+<div class="screen" id="screen">
+ <div class="processing" id="processing"><div class="spinner"></div><div style="font-size:20px;font-weight:bold" id="processingTitle">Waiting...</div><p class="muted" id="processingText">The video will be processed on the Windows server.</p></div>
+ <img id="selectionImage" alt="Paused video frame with player bounding boxes" onclick="pickTarget(event)">
+ <div id="idleText" class="muted">Press START RECORDING to begin.</div>
+</div>
+<p class="muted" id="screenHint">During recording, the Raspberry Pi saves the full video locally. No live video is streamed to the AI server.</p>
+<div id="progressWrap" class="hidden"><p class="muted">Video processing progress: <b id="progressText">0%</b></p><div class="progress"><div class="bar" id="progressBar"></div></div></div>
+</section>
+<aside class="panel"><h3>Session status</h3>
+<div class="stat"><span>Phase</span><span id="phase">IDLE</span></div>
+<div class="stat"><span>Raspberry Pi</span><span id="pi">OFFLINE</span></div>
+<div class="stat"><span>Video</span><span id="videoName">—</span></div>
+<div class="stat"><span>Processed frames</span><span id="frames">0 / 0</span></div>
+<div class="stat"><span>Target ID</span><span id="target">—</span></div>
+<div class="stat"><span>Last event</span><span id="event">Ready</span></div>
+<h3>Latest detected hit</h3><pre class="hit" id="hit">No hit detected yet.</pre>
+</aside></div>
+<div class="panel"><h3>Workflow</h3><ol class="muted"><li>Start the host server on Windows.</li><li>Run <code>pi_camera.py</code> on Raspberry Pi.</li><li>Press START RECORDING. Pi records the complete session locally.</li><li>Press STOP & UPLOAD. Pi closes the MP4 and uploads the entire file.</li><li>Windows processes the video frame by frame. When target selection is needed, this page shows a paused frame with bounding boxes.</li><li>Click the player you want to analyze. The server resumes processing from that point. If the target is lost again, it pauses and asks you to select again.</li></ol></div>
+</main>
+<script>
+let latest={detections:[]};let lastPhase='';let lastFrameUrl='';
+async function api(url,method='GET'){const r=await fetch(url,{method});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.detail||`HTTP ${r.status}`);return data;}
+function showProcessing(title,detail){document.getElementById('processing').style.display='block';document.getElementById('processingTitle').textContent=title;document.getElementById('processingText').textContent=detail;document.getElementById('selectionImage').style.display='none';document.getElementById('idleText').style.display='none';}
+function showIdle(text){document.getElementById('processing').style.display='none';document.getElementById('selectionImage').style.display='none';document.getElementById('idleText').style.display='block';document.getElementById('idleText').textContent=text;}
+async function startSession(){try{await api('/api/start','POST');}catch(e){alert(e.message);}}
+async function stopSession(){try{await api('/api/stop','POST');}catch(e){alert(e.message);}}
+async function skipFrame(){try{await api('/api/skip-frame','POST');}catch(e){alert(e.message);}}
+async function pickTarget(e){
+ const img=e.currentTarget;const rect=img.getBoundingClientRect();const iw=img.naturalWidth||1,ih=img.naturalHeight||1;
+ const scale=Math.min(rect.width/iw,rect.height/ih);const ox=(rect.width-iw*scale)/2,oy=(rect.height-ih*scale)/2;
+ const px=(e.clientX-rect.left-ox)/scale,py=(e.clientY-rect.top-oy)/scale;
+ for(const d of (latest.detections||[])){const [x1,y1,x2,y2]=d.box;if(px>=x1&&px<=x2&&py>=y1&&py<=y2){try{await api('/api/target/'+d.track_id,'POST');}catch(err){alert(err.message);}return;}}
+}
+async function refresh(){
+ try{
+  latest=await api('/api/status');const p=latest.phase;
+  document.getElementById('phase').textContent=(p||'idle').toUpperCase();
+  document.getElementById('pi').textContent=latest.pi_connected?'ONLINE':'OFFLINE';
+  document.getElementById('pi').className=latest.pi_connected?'good':'warning';
+  document.getElementById('videoName').textContent=latest.video_name||'—';
+  document.getElementById('frames').textContent=`${latest.processed_frames||0} / ${latest.video_frames||0}`;
+  document.getElementById('target').textContent=latest.target_id??'—';
+  document.getElementById('event').textContent=latest.event||'—';
+  document.getElementById('hit').textContent=latest.last_hit?JSON.stringify(latest.last_hit,null,2):'No hit detected yet.';
+  const recording=['recording_starting','recording'].includes(p);
+  document.getElementById('startBtn').disabled=!['idle','completed','error'].includes(p);
+  document.getElementById('stopBtn').disabled=!recording;
+  document.getElementById('skipBtn').classList.toggle('hidden',p!=='waiting_selection'||(latest.detections||[]).length>0);
+  const progressWrap=document.getElementById('progressWrap');progressWrap.classList.toggle('hidden',!['processing','waiting_selection','completed'].includes(p));
+  const pct=latest.progress||0;document.getElementById('progressText').textContent=pct.toFixed(1)+'%';document.getElementById('progressBar').style.width=pct+'%';
+  const img=document.getElementById('selectionImage');
+  if(p==='waiting_selection'){
+    document.getElementById('screenTitle').textContent='Select target player';
+    document.getElementById('screenHint').textContent='Video is PAUSED at this frame. Click a visible bounding box to select the player. The server will then continue processing.';
+    showProcessing('');document.getElementById('processing').style.display='none';
+    img.style.display='block';img.src='/api/selection-frame.jpg?t='+Date.now();document.getElementById('idleText').style.display='none';
+  }else if(p==='recording_starting'||p==='recording'){
+    document.getElementById('screenTitle').textContent='Recording on Raspberry Pi';
+    document.getElementById('screenHint').textContent='The Pi is recording locally. No video is being streamed to the Windows AI server.';
+    showProcessing('RECORDING','Raspberry Pi is saving the full video locally. Press STOP & UPLOAD when the rally/session is finished.');
+  }else if(p==='waiting_upload'||p==='uploading'){
+    document.getElementById('screenTitle').textContent='Uploading video';
+    document.getElementById('screenHint').textContent='The complete MP4 is being transferred from Raspberry Pi to Windows.';
+    showProcessing(p==='uploading'?'UPLOADING VIDEO':'WAITING FOR RASPBERRY PI','Please wait while the complete video is transferred to the server.');
+  }else if(p==='processing'){
+    document.getElementById('screenTitle').textContent='AI video processing';
+    document.getElementById('screenHint').textContent='The server is reading the video frame by frame. The preview is hidden except when target selection is required.';
+    showProcessing('AI IS PROCESSING THE VIDEO',latest.event||'YOLOv8 Pose, ByteTrack, Hit Detector and BiGRU are running on the Windows server.');
+  }else if(p==='completed'){
+    document.getElementById('screenTitle').textContent='Analysis completed';document.getElementById('screenHint').textContent='The full video has been processed.';
+    showProcessing('PROCESSING COMPLETED','The server reached the end of the video.');document.getElementById('processing').querySelector('.spinner').style.display='none';
+  }else if(p==='error'){
+    document.getElementById('screenTitle').textContent='Processing error';showProcessing('ERROR',latest.error||latest.event||'Unknown error');document.getElementById('processing').querySelector('.spinner').style.display='none';
+  }else{
+    document.getElementById('screenTitle').textContent='Session monitor';showIdle('Press START RECORDING to begin.');document.getElementById('screenHint').textContent='Pi records locally. The full video is uploaded only after STOP.';
+  }
+  lastPhase=p;
+ }catch(e){document.getElementById('event').textContent='Cannot read server status: '+e.message;}
+}
+setInterval(refresh,600);refresh();
+</script></body></html>

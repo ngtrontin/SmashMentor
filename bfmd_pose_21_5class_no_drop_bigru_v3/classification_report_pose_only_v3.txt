@@ -1,0 +1,11 @@
+              precision    recall  f1-score   support
+
+       smash     0.8848    0.8795    0.8822       332
+       drive     0.5391    0.5436    0.5413       241
+    net_shot     0.7328    0.6995    0.7158       639
+        lift     0.7129    0.6511    0.6806       450
+       block     0.5321    0.7028    0.6057       212
+
+    accuracy                         0.7001      1874
+   macro avg     0.6804    0.6953    0.6851      1874
+weighted avg     0.7073    0.7001    0.7019      1874

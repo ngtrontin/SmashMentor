@@ -1,0 +1,35 @@
+{
+  "model_name": "bfmd_pose_21_5class_no_drop_bigru_v3",
+  "dataset_name": "bfmd_pose_21_5class_no_drop",
+  "input_features": "pose_only",
+  "drop_removed": true,
+  "num_classes": 5,
+  "class_names": [
+    "smash",
+    "drive",
+    "net_shot",
+    "lift",
+    "block"
+  ],
+  "class_to_id": {
+    "smash": 0,
+    "drive": 1,
+    "net_shot": 2,
+    "lift": 3,
+    "block": 4
+  },
+  "test_loss": 0.8241654634475708,
+  "test_accuracy": 0.7001067235859125,
+  "macro_f1": 0.6851130329074732,
+  "weighted_f1": 0.7019198703006572,
+  "best_epoch": 18,
+  "epochs_trained": 33,
+  "best_val_loss": 0.9555553197860718,
+  "best_val_accuracy": 0.6735363006591797,
+  "normalization_file": "normalization.json",
+  "model_input_shape": [
+    21,
+    51
+  ],
+  "model_output_classes": 5
+}
