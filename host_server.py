@@ -5,6 +5,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
+from fastapi.staticfiles import StaticFiles
 
 import cv2
 import numpy as np
@@ -20,10 +21,10 @@ import uvicorn
 # ============================================================
 # CONFIG - EDIT MODEL PATHS FOR YOUR WINDOWS COMPUTER
 # ============================================================
-ROOT = Path(r"C:\Users\LENOVO\Desktop\SmashVision")
+ROOT = Path(r"C:\Users\ASUS\Documents\CODE\badmintonlab\SmashMentor")
 POSE_MODEL_PATH = ROOT / "yolov8n-pose.pt"
-HIT_MODEL_PATH = ROOT / "models" / "hit_detector" / "best_hit_detector.pt"
-CLASSIFIER_DIR = ROOT / "models" / "bfmd_pose_21_5class_no_drop_bigru_v3"
+HIT_MODEL_PATH = ROOT  / "hit_detector" / "best_hit_detector.pt"
+CLASSIFIER_DIR = ROOT  / "bfmd_pose_21_5class_no_drop_bigru_v3"
 CLASSIFIER_PATH = CLASSIFIER_DIR / "best_model_pose_only_v3.keras"
 CONFIG_PATH = CLASSIFIER_DIR / "config_pose_only_v3.json"
 
@@ -431,8 +432,7 @@ def processing_entry(video_path: Path, session_id: str):
 
 @app.get("/")
 def home():
-    return HTMLResponse((Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8"))
-
+   return HTMLResponse((Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8"))
 
 @app.get("/api/status")
 def get_status():
@@ -588,6 +588,48 @@ def selection_frame():
         return Response(status_code=204)
     return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
+WEB_DIR = Path(__file__).parent / "web"
+UPLOAD_DIR = Path(__file__).parent / "uploaded_videos"
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+@app.get("/api/videos")
+def list_uploaded_videos():
+    items = []
+    for f in sorted(UPLOAD_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True):
+        stat = f.stat()
+        items.append({
+            "filename": f.name,
+            "size_mb": round(stat.st_size / (1024 * 1024), 2),
+            "url": f"/uploaded_videos/{f.name}",
+        })
+    return {"videos": items}
+import re
+import shutil
+from datetime import datetime
+
+@app.post("/api/upload-video")
+async def upload_web_video(
+    file: UploadFile = File(...),
+    title: str = Form(""),
+):
+    safe_base = re.sub(r"[^a-zA-Z0-9_-]+", "_", title.strip())[:40] or "web_upload"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"{safe_base}_{stamp}.mp4"
+    save_path = UPLOAD_DIR / filename
+
+    with save_path.open("wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    # Gọi lại hàm khởi chạy phân tích video của host_server.py tại đây
+    # (giống hệt dòng xử lý trong route upload video từ Raspberry Pi)
+    return {
+        "ok": True,
+        "filename": filename,
+        "url": f"/uploaded_videos/{filename}",
+    }
+
+app.mount("/uploaded_videos", StaticFiles(directory=UPLOAD_DIR), name="uploaded_videos")
+app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
 
 if __name__ == "__main__":
     load_models()
