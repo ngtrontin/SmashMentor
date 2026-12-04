@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SmashVision — Bảng điều khiển AI</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="dashboard">
+  <header class="navbar">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-dot"></span>
+        <span>SmashVision</span>
+      </a>
+      <nav class="nav-links">
+        <a class="nav-link active" href="index.html">Phân tích &amp; Ghi hình</a>
+        <a class="nav-link" href="profile.html">Hồ sơ &amp; Dáng đánh</a>
+      </nav>
+      <div class="nav-user" id="navUser"></div>
+    </div>
+  </header>
+
+  <main>
+    <div class="top">
+      <div>
+        <h1 class="page-title">SmashVision</h1>
+        <div class="sub">Raspberry Pi recorder · Windows AI analysis server</div>
+      </div>
+      <div class="action-group">
+        <button id="startBtn" class="start" onclick="startSession()">START RECORDING</button>
+        <button id="stopBtn" class="stop" onclick="stopSession()" disabled>STOP &amp; UPLOAD</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <section class="panel">
+        <h3 id="screenTitle">Session monitor</h3>
+        <div class="screen" id="screen">
+          <div class="processing" id="processing">
+            <div class="spinner" id="processingSpinner"></div>
+            <div class="processing-title" id="processingTitle">Waiting...</div>
+            <p class="muted" id="processingText">The video will be processed on the Windows server.</p>
+          </div>
+          <img id="selectionImage" alt="Paused video frame with player bounding boxes" onclick="pickTarget(event)">
+          <div id="idleText" class="muted">Press START RECORDING to begin.</div>
+        </div>
+        <div id="skipControls" class="action-group hidden" style="margin-top: 12px;">
+          <button id="skipBtn" class="secondary" onclick="skipFrame(1)">BỎ QUA KHUNG NÀY (+1)</button>
+          <button id="skip10Btn" class="btn-accent" onclick="skipFrame(10)">BỎ QUA NHANH (+10 KHUNG)</button>
+        </div>
+        <p class="muted" id="screenHint">During recording, the Raspberry Pi saves the full video locally. No live video is streamed to the AI server.</p>
+        <div id="progressWrap" class="hidden">
+          <p class="muted">Video processing progress: <b id="progressText">0%</b></p>
+          <div class="progress">
+            <div class="bar" id="progressBar"></div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel">
+        <h3>Session status</h3>
+        <div class="stat"><span>Phase</span><span id="phase">IDLE</span></div>
+        <div class="stat"><span>Raspberry Pi</span><span id="pi">OFFLINE</span></div>
+        <div class="stat"><span>Video</span><span id="videoName">—</span></div>
+        <div class="stat"><span>Processed frames</span><span id="frames">0 / 0</span></div>
+        <div class="stat"><span>Target ID</span><span id="target">—</span></div>
+        <div class="stat"><span>Last event</span><span id="event">Ready</span></div>
+
+        <h3 style="margin-top: 18px;">Latest detected hit</h3>
+        <pre class="hit" id="hit">No hit detected yet.</pre>
+      </aside>
+    </div>
+
+    <div class="panel">
+      <h3>Workflow</h3>
+      <ol class="muted">
+        <li>Start the host server on Windows.</li>
+        <li>Run <code>pi_camera.py</code> on Raspberry Pi.</li>
+        <li>Press START RECORDING. Pi records the complete session locally.</li>
+        <li>Press STOP &amp; UPLOAD. Pi closes the MP4 and uploads the entire file.</li>
+        <li>Windows processes the video frame by frame. Frames with no detected players are skipped automatically.</li>
+        <li>Click the player you want to analyze, or press BỎ QUA if your player is occluded by someone else.</li>
+      </ol>
+    </div>
+  </main>
+
+  <script src="app.js?v=3"></script>
+</body>
+</html>

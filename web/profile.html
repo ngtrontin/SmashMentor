@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SmashVision — Hồ sơ, Đường cầu &amp; Video</title>
+  <link rel="stylesheet" href="style.css?v=4">
+</head>
+<body data-page="profile">
+  <header class="navbar">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-dot"></span>
+        <span>SmashVision</span>
+      </a>
+      <nav class="nav-links">
+        <a class="nav-link" href="index.html">Phân tích &amp; Ghi hình</a>
+        <a class="nav-link active" href="profile.html">Hồ sơ &amp; Dáng đánh</a>
+      </nav>
+      <div class="nav-user" id="navUser"></div>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="profile-hero">
+        <div class="profile-identity">
+          <div class="avatar avatar-lg" id="profileAvatar">SV</div>
+          <div>
+            <h1 class="page-title" id="profileName" style="font-size: 24px; margin-bottom: 4px;">Người chơi SmashVision</h1>
+            <div class="sub" id="profileSub">Chưa đăng nhập · Đang xem dữ liệu cục bộ</div>
+            <div style="margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap;">
+              <span class="badge" id="profileLevelBadge">Trung bình - Khá</span>
+              <span class="badge badge-green" id="profileHandBadge">Tay phải</span>
+              <span class="badge badge-amber" id="profileBmiBadge">BMI: 22.0</span>
+            </div>
+          </div>
+        </div>
+        <div class="action-group">
+          <button class="btn-accent" onclick="openEditProfileModal()">Chỉnh sửa thông tin</button>
+          <a class="btn start" href="index.html">Quay buổi tập mới</a>
+        </div>
+      </div>
+
+      <div class="grid-4" style="margin-top: 18px;">
+        <div class="metric-card">
+          <div class="metric-label">Chiều cao</div>
+          <div class="metric-value" id="statHeight">172 cm</div>
+          <div class="metric-note" id="statReach">Tầm với ước tính: ~224 cm</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Cân nặng</div>
+          <div class="metric-value" id="statWeight">65 kg</div>
+          <div class="metric-note" id="statBmiText">Chỉ số BMI bình thường</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Tổng cú đánh phân tích</div>
+          <div class="metric-value" id="statTotalHits">0</div>
+          <div class="metric-note" id="statTopStroke">Cú đánh chủ đạo: —</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Điểm dáng đánh AI</div>
+          <div class="metric-value" id="statPoseScore">—</div>
+          <div class="metric-note">Tổng hợp từ YOLOv8 Pose + BiGRU</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="panel">
+        <div class="panel-header">
+          <h3>Phân bổ 5 nhóm đường cầu</h3>
+          <span class="badge">Mô hình BiGRU V3 · 5 Class</span>
+        </div>
+        <div id="strokeBreakdown"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h3>Phân tích dáng đánh &amp; Tư thế</h3>
+          <span class="badge badge-green">YOLOv8 Pose</span>
+        </div>
+        <div id="poseAnalysisList"></div>
+      </section>
+    </div>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h3>Lịch sử đường cầu đã nhận diện</h3>
+        <div class="filter-bar">
+          <select id="hitFilterSelect" onchange="renderHitHistory()">
+            <option value="all">Tất cả đường cầu</option>
+            <option value="smash">Smash (Đập cầu)</option>
+            <option value="drive">Drive (Tạt cầu)</option>
+            <option value="net_shot">Net Shot (Bỏ nhỏ)</option>
+            <option value="lift">Lift (Phông/Lốp)</option>
+            <option value="block">Block (Chặn cầu)</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Thời gian</th>
+              <th>Video</th>
+              <th>Loại đường cầu</th>
+              <th>Độ tin cậy AI</th>
+              <th>Đánh giá dáng đánh</th>
+            </tr>
+          </thead>
+          <tbody id="hitHistoryBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h3>Các video đã đăng &amp; ghi hình</h3>
+          <div class="sub">Đồng bộ tự động từ thư mục <code>uploaded_videos</code> trên máy chủ Windows và các video tải lên</div>
+        </div>
+        <div class="filter-bar">
+          <input type="text" id="videoSearch" placeholder="Tìm theo tên video..." oninput="renderVideos()">
+          <button class="btn-accent btn-sm" onclick="openUploadVideoModal()">+ Thêm video</button>
+          <button class="btn-secondary btn-sm" onclick="syncServerVideos()">Làm mới từ Server</button>
+        </div>
+      </div>
+      <div class="video-grid" id="videoGrid"></div>
+    </section>
+  </main>
+
+  <div class="modal-backdrop hidden" id="editProfileModal" onclick="closeModalOnBackdrop(event, 'editProfileModal')">
+    <div class="modal" style="max-width: 520px;">
+      <div class="panel-header">
+        <h3>Cập nhật thông tin cá nhân</h3>
+        <button class="btn-secondary btn-sm" onclick="closeModal('editProfileModal')">Đóng</button>
+      </div>
+      <form onsubmit="saveProfileChanges(event)">
+        <div class="form-group">
+          <label for="editName">Họ và tên</label>
+          <input type="text" id="editName" required>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="editHeight">Chiều cao (cm)</label>
+            <input type="number" id="editHeight" min="120" max="230" required>
+          </div>
+          <div class="form-group">
+            <label for="editWeight">Cân nặng (kg)</label>
+            <input type="number" id="editWeight" min="35" max="150" step="0.5" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="editHand">Tay thuận</label>
+            <select id="editHand">
+              <option value="Tay phải">Tay phải</option>
+              <option value="Tay trái">Tay trái</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="editLevel">Trình độ</label>
+            <select id="editLevel">
+              <option value="Phong trào">Phong trào</option>
+              <option value="Trung bình - Khá">Trung bình - Khá</option>
+              <option value="Bán chuyên">Bán chuyên</option>
+              <option value="Chuyên nghiệp">Chuyên nghiệp</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="editGoal">Mục tiêu luyện tập</label>
+          <input type="text" id="editGoal" placeholder="VD: Cải thiện góc đập smash và bộ chân lên lưới">
+        </div>
+        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px;">
+          <button type="button" class="btn-secondary" onclick="closeModal('editProfileModal')">Hủy</button>
+          <button type="submit" class="start">Lưu thay đổi</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="uploadVideoModal" onclick="closeModalOnBackdrop(event, 'uploadVideoModal')">
+    <div class="modal" style="max-width: 500px;">
+      <div class="panel-header">
+        <h3>Đăng video để AI tự động phân tích</h3>
+        <button class="btn-secondary btn-sm" onclick="closeModal('uploadVideoModal')">Đóng</button>
+      </div>
+      <div id="uploadVideoStatus" class="alert hidden"></div>
+      <form onsubmit="handleAddVideo(event)">
+        <div class="form-group">
+          <label for="vidTitle">Tên / Tiêu đề video</label>
+          <input type="text" id="vidTitle" placeholder="VD: Tập đập cầu chéo sân - 04/12" required>
+        </div>
+        <div class="form-group">
+          <label for="vidFile">Chọn tệp video (MP4)</label>
+          <input type="file" id="vidFile" accept="video/mp4,video/*" required>
+        </div>
+        <p class="muted" style="margin: 0 0 14px;">
+          Sau khi tải lên, AI sẽ tự động nhận diện đường cầu, số cú đánh và dáng đánh. Trang sẽ chuyển sang màn hình phân tích để bạn chọn người chơi cần theo dõi.
+        </p>
+        <div style="display: flex; justify-content: flex-end; gap: 8px;">
+          <button type="button" class="btn-secondary" onclick="closeModal('uploadVideoModal')">Hủy</button>
+          <button type="submit" id="uploadVideoSubmitBtn" class="start">Tải lên &amp; Phân tích AI</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="videoDetailsModal" onclick="closeModalOnBackdrop(event, 'videoDetailsModal')">
+    <div class="modal detail-modal">
+      <div class="panel-header">
+        <div>
+          <h3 id="detailModalTitle">Chi tiết phân tích video</h3>
+          <div class="sub" id="detailModalSub">—</div>
+        </div>
+        <button class="btn-secondary btn-sm" onclick="closeModal('videoDetailsModal')">Đóng</button>
+      </div>
+      <div id="detailModalBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="videoPlayerModal" onclick="closeModalOnBackdrop(event, 'videoPlayerModal')">
+    <div class="modal">
+      <div class="panel-header">
+        <h3 id="playerTitle">Xem video</h3>
+        <button class="btn-secondary btn-sm" onclick="closeVideoPlayer()">Đóng</button>
+      </div>
+      <video id="playerElement" controls playsinline></video>
+      <p class="muted" id="playerNote" style="margin: 12px 0 0;"></p>
+    </div>
+  </div>
+
+  <script src="app.js?v=4"></script>
+</body>
+</html>

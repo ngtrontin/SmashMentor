@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SmashVision — Đăng nhập &amp; Đăng ký</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-page="auth">
+  <header class="navbar">
+    <div class="nav-inner">
+      <a class="brand" href="index.html">
+        <span class="brand-dot"></span>
+        <span>SmashVision</span>
+      </a>
+      <nav class="nav-links">
+        <a class="nav-link" href="index.html">Phân tích &amp; Ghi hình</a>
+        <a class="nav-link" href="profile.html">Hồ sơ &amp; Dáng đánh</a>
+      </nav>
+      <div class="nav-user" id="navUser"></div>
+    </div>
+  </header>
+
+  <div class="auth-wrap">
+    <div class="auth-card">
+      <h2 style="margin: 0 0 6px;">Tài khoản SmashVision</h2>
+      <div class="sub">Lưu hồ sơ thể chất, phân tích đường cầu và quản lý video luyện tập</div>
+
+      <div class="auth-tabs">
+        <button type="button" class="auth-tab active" id="tabLogin" onclick="switchAuthTab('login')">Đăng nhập</button>
+        <button type="button" class="auth-tab" id="tabRegister" onclick="switchAuthTab('register')">Đăng ký</button>
+      </div>
+
+      <div id="authMessage" class="alert hidden"></div>
+
+      <form id="loginForm" onsubmit="handleLogin(event)">
+        <div class="form-group">
+          <label for="loginEmail">Email</label>
+          <input type="email" id="loginEmail" placeholder="vd: player@smashvision.vn" required>
+        </div>
+        <div class="form-group">
+          <label for="loginPassword">Mật khẩu</label>
+          <input type="password" id="loginPassword" placeholder="Nhập mật khẩu" required>
+        </div>
+        <button type="submit" class="btn-accent" style="width: 100%; margin-top: 6px;">Đăng nhập</button>
+        <button type="button" class="btn-secondary" style="width: 100%; margin-top: 10px;" onclick="demoLogin()">Dùng tài khoản mẫu để xem nhanh</button>
+      </form>
+
+      <form id="registerForm" class="hidden" onsubmit="handleRegister(event)">
+        <div class="form-group">
+          <label for="regName">Họ và tên</label>
+          <input type="text" id="regName" placeholder="Nguyễn Văn A" required>
+        </div>
+        <div class="form-group">
+          <label for="regEmail">Email</label>
+          <input type="email" id="regEmail" placeholder="email@example.com" required>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="regPassword">Mật khẩu</label>
+            <input type="password" id="regPassword" minlength="6" placeholder="Tối thiểu 6 ký tự" required>
+          </div>
+          <div class="form-group">
+            <label for="regConfirm">Nhập lại mật khẩu</label>
+            <input type="password" id="regConfirm" minlength="6" placeholder="Xác nhận mật khẩu" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="regHeight">Chiều cao (cm)</label>
+            <input type="number" id="regHeight" min="120" max="230" value="172" required>
+          </div>
+          <div class="form-group">
+            <label for="regWeight">Cân nặng (kg)</label>
+            <input type="number" id="regWeight" min="35" max="150" step="0.5" value="65" required>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="regHand">Tay thuận</label>
+            <select id="regHand">
+              <option value="Tay phải">Tay phải</option>
+              <option value="Tay trái">Tay trái</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="regLevel">Trình độ</label>
+            <select id="regLevel">
+              <option value="Phong trào">Phong trào</option>
+              <option value="Trung bình - Khá">Trung bình - Khá</option>
+              <option value="Bán chuyên">Bán chuyên</option>
+              <option value="Chuyên nghiệp">Chuyên nghiệp</option>
+            </select>
+          </div>
+        </div>
+        <button type="submit" class="start" style="width: 100%; margin-top: 6px;">Tạo tài khoản</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
