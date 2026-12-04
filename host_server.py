@@ -1,10 +1,14 @@
 import json
+import csv
+import math
 import shutil
 import threading
 import time
 import uuid
 from collections import deque
+from datetime import datetime
 from pathlib import Path
+from fastapi.staticfiles import StaticFiles
 
 import cv2
 import numpy as np
@@ -20,10 +24,10 @@ import uvicorn
 # ============================================================
 # CONFIG - EDIT MODEL PATHS FOR YOUR WINDOWS COMPUTER
 # ============================================================
-ROOT = Path(r"C:\Users\LENOVO\Desktop\SmashVision")
+ROOT = Path(r"C:\Users\ASUS\Documents\CODE\badmintonlab\SmashMentor")
 POSE_MODEL_PATH = ROOT / "yolov8n-pose.pt"
-HIT_MODEL_PATH = ROOT / "models" / "hit_detector" / "best_hit_detector.pt"
-CLASSIFIER_DIR = ROOT / "models" / "bfmd_pose_21_5class_no_drop_bigru_v3"
+HIT_MODEL_PATH = ROOT  / "hit_detector" / "best_hit_detector.pt"
+CLASSIFIER_DIR = ROOT  / "bfmd_pose_21_5class_no_drop_bigru_v3"
 CLASSIFIER_PATH = CLASSIFIER_DIR / "best_model_pose_only_v3.keras"
 CONFIG_PATH = CLASSIFIER_DIR / "config_pose_only_v3.json"
 
@@ -42,6 +46,28 @@ MIN_KP_CONF = 0.25
 JPEG_QUALITY = 85
 UPLOAD_DIR = Path(__file__).parent / "uploaded_videos"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+# ============================================================
+# GOLDEN-ANGLE SCORING CONFIG
+# ============================================================
+# Point this to the folder created by the BFMD golden-angle preparation script.
+# It must contain golden_angle_reference.csv.
+GOLDEN_DIR = Path(
+    r"C:\\Users\\LENOVO\\Desktop\\SmashVision\\dataset\\bfmd_pose_21_5class_no_drop\\analysis\\golden_angles_pose_only_v3"
+)
+GOLDEN_REFERENCE_PATH = GOLDEN_DIR / "golden_angle_reference.csv"
+
+# Results are grouped by match/session, then by predicted shot class.
+RESULTS_DIR = Path(__file__).parent / "match_results"
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+ANGLE_PHASES = {
+    "before_hit": range(0, 10),  # frames -10 ... -1
+    "hit": [10],                 # frame 0
+    "after_hit": range(11, 21),  # frames +1 ... +10
+}
+ANGLE_MIN_CONF = 0.25
+ANGLE_MIN_VALID_POINTS = 3
 
 # ============================================================
 # APP + SHARED STATE
@@ -86,6 +112,8 @@ hit_threshold = 0.60
 MEAN_X = STD_X = MEAN_Y = STD_Y = 0.0
 CLASS_NAMES = ["smash", "drive", "net_shot", "lift", "block"]
 processing_thread = None
+GOLDEN_REFERENCE = {}
+GOLDEN_REFERENCE_LOADED = False
 
 
 class HitDetector(nn.Module):
@@ -192,6 +220,273 @@ def classify(sequence):
     ]
 
 
+# ============================================================
+# GOLDEN-ANGLE SCORING
+# ============================================================
+# COCO-17 keypoint order used by YOLOv8-Pose and the BFMD pose dataset:
+# 5 L-shoulder, 6 R-shoulder, 7 L-elbow, 8 R-elbow,
+# 9 L-wrist, 10 R-wrist, 11 L-hip, 12 R-hip,
+# 13 L-knee, 14 R-knee, 15 L-ankle, 16 R-ankle.
+
+ANGLE_TRIPLETS = {
+    "left_elbow": (5, 7, 9),
+    "right_elbow": (6, 8, 10),
+    "left_shoulder": (7, 5, 11),
+    "right_shoulder": (8, 6, 12),
+    "left_hip": (5, 11, 13),
+    "right_hip": (6, 12, 14),
+    "left_knee": (11, 13, 15),
+    "right_knee": (12, 14, 16),
+}
+
+
+def _angle_3points(a, b, c):
+    """Return the 2D included angle ABC in degrees."""
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    c = np.asarray(c, dtype=np.float64)
+    ba = a - b
+    bc = c - b
+    denom = np.linalg.norm(ba) * np.linalg.norm(bc)
+    if denom < 1e-8:
+        return None
+    cosine = np.clip(np.dot(ba, bc) / denom, -1.0, 1.0)
+    return float(np.degrees(np.arccos(cosine)))
+
+
+def calculate_frame_angles(pose_flat, image_width, image_height):
+    """
+    pose_flat: 51 features = 17 COCO keypoints * (x_norm, y_norm, confidence).
+    Convert normalized coordinates back to image-pixel proportions before
+    computing angles, so x/y aspect ratio is respected.
+    """
+    points = np.asarray(pose_flat, dtype=np.float32).reshape(17, 3)
+    xy = points[:, :2].copy()
+    conf = points[:, 2]
+    xy[:, 0] *= float(image_width)
+    xy[:, 1] *= float(image_height)
+
+    result = {}
+    for name, (ia, ib, ic) in ANGLE_TRIPLETS.items():
+        if min(conf[ia], conf[ib], conf[ic]) < ANGLE_MIN_CONF:
+            result[name] = None
+        else:
+            result[name] = _angle_3points(xy[ia], xy[ib], xy[ic])
+
+    # Trunk lean: angle between hip-midpoint -> shoulder-midpoint and vertical.
+    required = [5, 6, 11, 12]
+    if min(conf[required]) >= ANGLE_MIN_CONF:
+        shoulder_mid = (xy[5] + xy[6]) / 2.0
+        hip_mid = (xy[11] + xy[12]) / 2.0
+        trunk = shoulder_mid - hip_mid
+        norm = np.linalg.norm(trunk)
+        if norm > 1e-8:
+            # Image vertical axis; absolute angle from upright.
+            vertical = np.array([0.0, -1.0])
+            result["trunk_lean"] = float(
+                np.degrees(np.arccos(np.clip(np.dot(trunk, vertical) / norm, -1.0, 1.0)))
+            )
+        else:
+            result["trunk_lean"] = None
+    else:
+        result["trunk_lean"] = None
+
+    return result
+
+
+def load_golden_reference():
+    """
+    Load the reference table once. Expected columns:
+    class_name, phase, joint, sample_count, mean_deg, std_deg,
+    median_deg, q25_deg, q75_deg, ...
+    """
+    global GOLDEN_REFERENCE, GOLDEN_REFERENCE_LOADED
+
+    if not GOLDEN_REFERENCE_PATH.exists():
+        raise FileNotFoundError(
+            "Cannot find golden-angle reference CSV: "
+            f"{GOLDEN_REFERENCE_PATH}. Update GOLDEN_DIR in host_server.py."
+        )
+
+    import pandas as pd
+    df = pd.read_csv(GOLDEN_REFERENCE_PATH)
+
+    required = {
+        "class_name", "phase", "joint", "median_deg",
+        "std_deg", "q25_deg", "q75_deg"
+    }
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(
+            "golden_angle_reference.csv is missing columns: "
+            + ", ".join(sorted(missing))
+        )
+
+    ref = {}
+    for row in df.to_dict("records"):
+        key = (str(row["class_name"]), str(row["phase"]), str(row["joint"]))
+        ref[key] = {
+            "median": float(row["median_deg"]) if pd.notna(row["median_deg"]) else np.nan,
+            "std": float(row["std_deg"]) if pd.notna(row["std_deg"]) else np.nan,
+            "q25": float(row["q25_deg"]) if pd.notna(row["q25_deg"]) else np.nan,
+            "q75": float(row["q75_deg"]) if pd.notna(row["q75_deg"]) else np.nan,
+            "sample_count": (
+                int(row["sample_count"])
+                if "sample_count" in row and pd.notna(row["sample_count"])
+                else 0
+            ),
+        }
+
+    if not ref:
+        raise ValueError("Golden-angle reference CSV contains no usable rows.")
+
+    GOLDEN_REFERENCE = ref
+    GOLDEN_REFERENCE_LOADED = True
+    print(f"Loaded {len(ref)} golden-angle reference entries from {GOLDEN_REFERENCE_PATH}")
+
+
+def _phase_angle_medians(sequence, width, height):
+    """Calculate one median angle per joint for each of the 3 stroke phases."""
+    per_frame = [
+        calculate_frame_angles(frame, width, height)
+        for frame in sequence
+    ]
+    phase_values = {}
+    for phase, indices in ANGLE_PHASES.items():
+        phase_values[phase] = {}
+        for joint in list(ANGLE_TRIPLETS.keys()) + ["trunk_lean"]:
+            vals = [
+                per_frame[i].get(joint)
+                for i in indices
+                if i < len(per_frame) and per_frame[i].get(joint) is not None
+            ]
+            phase_values[phase][joint] = (
+                float(np.median(vals)) if len(vals) >= ANGLE_MIN_VALID_POINTS else None
+            )
+    return phase_values
+
+
+def score_against_golden_angles(sequence, predicted_class, width, height):
+    """
+    Compare each phase/joint median with the BFMD reference for the predicted class.
+    Per-joint score = 100 * exp(-0.5 * z^2), where z is robust deviation from
+    reference median. This measures similarity to BFMD examples, not an
+    absolute or medically validated ideal-technique score.
+    """
+    if not GOLDEN_REFERENCE_LOADED:
+        load_golden_reference()
+
+    phase_angles = _phase_angle_medians(sequence, width, height)
+    details = []
+    phase_scores = {}
+
+    for phase, joints in phase_angles.items():
+        this_phase = []
+        for joint, actual in joints.items():
+            if actual is None:
+                continue
+
+            ref = GOLDEN_REFERENCE.get((predicted_class, phase, joint))
+            if ref is None or not np.isfinite(ref["median"]):
+                continue
+
+            # Prefer IQR-derived robust sigma; fall back to standard deviation.
+            iqr_sigma = (ref["q75"] - ref["q25"]) / 1.349
+            sigma = iqr_sigma if np.isfinite(iqr_sigma) and iqr_sigma > 1e-6 else ref["std"]
+            if not np.isfinite(sigma) or sigma < 1e-6:
+                sigma = 8.0  # conservative 8-degree floor for near-constant references
+
+            deviation = float(actual - ref["median"])
+            z = abs(deviation) / max(float(sigma), 5.0)
+            joint_score = float(100.0 * math.exp(-0.5 * z * z))
+            this_phase.append(joint_score)
+
+            details.append({
+                "phase": phase,
+                "joint": joint,
+                "actual_angle_deg": round(float(actual), 2),
+                "reference_median_deg": round(float(ref["median"]), 2),
+                "reference_q25_deg": round(float(ref["q25"]), 2) if np.isfinite(ref["q25"]) else None,
+                "reference_q75_deg": round(float(ref["q75"]), 2) if np.isfinite(ref["q75"]) else None,
+                "deviation_deg": round(deviation, 2),
+                "score": round(joint_score, 2),
+                "reference_sample_count": ref["sample_count"],
+            })
+
+        phase_scores[phase] = round(float(np.mean(this_phase)), 2) if this_phase else None
+
+    all_scores = [x["score"] for x in details]
+    overall = round(float(np.mean(all_scores)), 2) if all_scores else None
+
+    return {
+        "scoring_method": "BFMD reference similarity; robust z-score with Gaussian score",
+        "predicted_class": predicted_class,
+        "overall_score": overall,
+        "phase_scores": phase_scores,
+        "joint_details": details,
+        "angles_by_phase": {
+            phase: {
+                joint: round(value, 2) if value is not None else None
+                for joint, value in joints.items()
+            }
+            for phase, joints in phase_angles.items()
+        },
+        "score_interpretation": (
+            "Similarity score against BFMD reference-angle distributions; "
+            "not a universal optimal-technique or injury-risk score."
+        ),
+    }
+
+
+def create_match_result_folder(video_path, session_id):
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(video_path).stem)[:50]
+    folder = RESULTS_DIR / f"{timestamp}_{safe_stem}_{session_id[:8]}"
+    folder.mkdir(parents=True, exist_ok=True)
+    for class_name in CLASS_NAMES:
+        (folder / class_name).mkdir(exist_ok=True)
+    return folder
+
+
+def save_hit_result(match_folder, hit_event):
+    """Save each detected stroke under its predicted-class folder."""
+    class_name = hit_event["predictions"][0]["class"]
+    class_folder = match_folder / class_name
+    class_folder.mkdir(parents=True, exist_ok=True)
+
+    hit_no = int(hit_event["hit_number"])
+    filename = f"hit_{hit_no:03d}_frame_{hit_event['frame']:06d}"
+    json_path = class_folder / f"{filename}.json"
+    json_path.write_text(
+        json.dumps(hit_event, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+
+    score = hit_event.get("score", {})
+    flat_row = {
+        "hit_number": hit_no,
+        "frame": hit_event["frame"],
+        "timestamp_seconds": hit_event.get("timestamp_seconds"),
+        "target_id": hit_event.get("target_id"),
+        "predicted_class": class_name,
+        "prediction_confidence": hit_event["predictions"][0]["confidence"],
+        "overall_score": score.get("overall_score"),
+        "before_hit_score": score.get("phase_scores", {}).get("before_hit"),
+        "hit_score": score.get("phase_scores", {}).get("hit"),
+        "after_hit_score": score.get("phase_scores", {}).get("after_hit"),
+        "json_file": json_path.name,
+    }
+    csv_path = class_folder / "scores.csv"
+    write_header = not csv_path.exists()
+    with csv_path.open("a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=list(flat_row.keys()))
+        if write_header:
+            writer.writeheader()
+        writer.writerow(flat_row)
+
+    return str(json_path)
+
+
 def clear_temporal_state(history, candidate_state):
     history.clear()
     candidate_state["streak"] = 0
@@ -253,6 +548,12 @@ def publish_selection_frame(frame, detections, reason):
 
 def process_video(video_path: Path, session_id: str):
     history = deque(maxlen=max(hit_window, POSE_FRAMES))
+    # Keep raw pose windows separately so the 21-frame scoring window can be
+    # centered on the detected hit (same alignment as BFMD training windows).
+    pose_buffer = deque(maxlen=120)
+    pending_hit = None
+    match_folder = create_match_result_folder(video_path, session_id)
+    hit_counter = 0
     candidate_state = {"streak": 0}
     last_hit_frame = -10**9
     frame_no = 0
@@ -351,9 +652,11 @@ def process_video(video_path: Path, session_id: str):
         if not valid_pose:
             clear_temporal_state(history, candidate_state)
         else:
+            global_pose = pose_global_features(kp, width, height)
+            pose_buffer.append({"frame": frame_no, "global": global_pose})
             history.append({
                 "hit": pose_hit_features(kp, box),
-                "global": pose_global_features(kp, width, height),
+                "global": global_pose,
                 "id": current_target_id,
                 "frame": frame_no,
             })
@@ -376,28 +679,82 @@ def process_video(video_path: Path, session_id: str):
                 hit_probability is not None
                 and hit_probability >= hit_threshold
                 and frame_no - last_hit_frame >= MIN_HIT_GAP
+                and pending_hit is None
             ):
+                if candidate_state["streak"] == 0:
+                    candidate_state["first_probability"] = hit_probability
                 candidate_state["streak"] += 1
             else:
                 candidate_state["streak"] = 0
 
-            if candidate_state["streak"] >= CONFIRM_FRAMES and len(history) >= POSE_FRAMES:
-                recent_pose = list(history)[-POSE_FRAMES:]
-                predictions = classify(np.asarray([x["global"] for x in recent_pose], dtype=np.float32))
-                hit_event = {
-                    "frame": frame_no,
-                    "timestamp_seconds": round(frame_no / fps, 3) if fps > 0 else None,
+            # The first positive frame is treated as the hit center. Wait for
+            # 10 post-hit frames before classifying/scoring the centered window.
+            if (
+                candidate_state["streak"] >= CONFIRM_FRAMES
+                and len(history) >= POSE_FRAMES
+                and pending_hit is None
+            ):
+                event_frame = frame_no - CONFIRM_FRAMES + 1
+                pending_hit = {
+                    "frame": event_frame,
+                    "hit_probability": float(candidate_state.get("first_probability", hit_probability)),
                     "target_id": current_target_id,
-                    "hit_probability": hit_probability,
-                    "predictions": predictions,
                 }
-                with state_lock:
-                    state["last_hit"] = hit_event
-                    state["event"] = f"Hit detected: {predictions[0]['class']}"
-                print("[HIT]", hit_event)
-                last_hit_frame = frame_no
+                last_hit_frame = event_frame
                 candidate_state["streak"] = 0
                 history.clear()
+
+        # Process a confirmed hit only after the full centered 21-frame window
+        # (10 before + hit frame + 10 after) has been collected.
+        if pending_hit is not None and frame_no >= pending_hit["frame"] + 10:
+            first_frame = pending_hit["frame"] - 10
+            last_frame = pending_hit["frame"] + 10
+            frame_lookup = {item["frame"]: item["global"] for item in pose_buffer}
+            expected_frames = list(range(first_frame, last_frame + 1))
+
+            if all(f in frame_lookup for f in expected_frames):
+                pose_sequence = np.asarray(
+                    [frame_lookup[f] for f in expected_frames], dtype=np.float32
+                )
+                predictions = classify(pose_sequence)
+                predicted_class = predictions[0]["class"]
+                score_result = score_against_golden_angles(
+                    pose_sequence, predicted_class, width, height
+                )
+                hit_counter += 1
+                hit_event = {
+                    "hit_number": hit_counter,
+                    "frame": pending_hit["frame"],
+                    "timestamp_seconds": (
+                        round(pending_hit["frame"] / fps, 3) if fps > 0 else None
+                    ),
+                    "target_id": pending_hit["target_id"],
+                    "hit_probability": pending_hit["hit_probability"],
+                    "predictions": predictions,
+                    "score": score_result,
+                    "pose_window_frames": [first_frame, last_frame],
+                }
+                saved_json = save_hit_result(match_folder, hit_event)
+                hit_event["saved_result_json"] = saved_json
+                with state_lock:
+                    state["last_hit"] = hit_event
+                    state["event"] = (
+                        f"Hit detected: {predicted_class} | "
+                        f"Golden-angle score: {score_result['overall_score']}"
+                    )
+                print("[HIT]", json.dumps(hit_event, ensure_ascii=False))
+            else:
+                missing = [f for f in expected_frames if f not in frame_lookup]
+                print(
+                    f"[HIT WINDOW SKIPPED] center={pending_hit['frame']}; "
+                    f"missing pose frames={missing[:10]}"
+                )
+                with state_lock:
+                    state["event"] = (
+                        f"Hit at frame {pending_hit['frame']} detected, "
+                        "but pose window was incomplete; score not generated."
+                    )
+            pending_hit = None
 
         # During normal inference, the web UI shows a processing screen, not live video.
         with state_lock:
@@ -408,6 +765,18 @@ def process_video(video_path: Path, session_id: str):
             state["detections"] = detections
 
     cap.release()
+    match_summary = {
+        "session_id": session_id,
+        "video_name": Path(video_path).name,
+        "total_detected_hits": hit_counter,
+        "result_folder": str(match_folder),
+        "completed_at": datetime.now().isoformat(timespec="seconds"),
+        "class_folders": CLASS_NAMES,
+    }
+    (match_folder / "match_summary.json").write_text(
+        json.dumps(match_summary, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
     with state_lock:
         if state["session_id"] == session_id and state["phase"] != "stopping":
             state["phase"] = "completed"
@@ -431,8 +800,7 @@ def processing_entry(video_path: Path, session_id: str):
 
 @app.get("/")
 def home():
-    return HTMLResponse((Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8"))
-
+   return HTMLResponse((Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8"))
 
 @app.get("/api/status")
 def get_status():
@@ -588,7 +956,81 @@ def selection_frame():
         return Response(status_code=204)
     return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
+WEB_DIR = Path(__file__).parent / "web"
+UPLOAD_DIR = Path(__file__).parent / "uploaded_videos"
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+@app.get("/api/videos")
+def list_uploaded_videos():
+    items = []
+    for f in sorted(UPLOAD_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True):
+        stat = f.stat()
+        items.append({
+            "filename": f.name,
+            "size_mb": round(stat.st_size / (1024 * 1024), 2),
+            "url": f"/uploaded_videos/{f.name}",
+        })
+    return {"videos": items}
+import re
+import shutil
+from datetime import datetime
+
+@app.post("/api/upload-video")
+async def upload_web_video(
+    file: UploadFile = File(...),
+    title: str = Form(""),
+):
+    safe_base = re.sub(r"[^a-zA-Z0-9_-]+", "_", title.strip())[:40] or "web_upload"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"{safe_base}_{stamp}.mp4"
+    save_path = UPLOAD_DIR / filename
+
+    with save_path.open("wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    with state_lock:
+        if state["phase"] in {"recording_starting", "recording", "waiting_upload", "uploading", "processing", "waiting_selection"}:
+            save_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=409, detail="A session is already running.")
+        sid = uuid.uuid4().hex
+        state.update({
+            "phase": "processing",
+            "event": "Video uploaded from web. Starting AI analysis...",
+            "session_id": sid,
+            "recording_requested": False,
+            "video_name": filename,
+            "video_path": str(save_path),
+            "video_fps": 0.0,
+            "video_frames": 0,
+            "processed_frames": 0,
+            "progress": 0.0,
+            "target_id": None,
+            "selection_required": False,
+            "selection_reason": None,
+            "detections": [],
+            "jpeg": None,
+            "last_hit": None,
+            "error": None,
+        })
+
+    global processing_thread
+    processing_thread = threading.Thread(
+        target=processing_entry, args=(save_path, sid), daemon=True
+    )
+    processing_thread.start()
+
+    return {
+        "ok": True,
+        "session_id": sid,
+        "filename": filename,
+        "url": f"/uploaded_videos/{filename}",
+        "message": "Video uploaded. AI analysis started.",
+    }
+
+app.mount("/uploaded_videos", StaticFiles(directory=UPLOAD_DIR), name="uploaded_videos")
+app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
 
 if __name__ == "__main__":
     load_models()
+    load_golden_reference()
     uvicorn.run(app, host=HOST, port=PORT, log_level="info")
