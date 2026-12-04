@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SmashVision — Hồ sơ, Đường cầu &amp; Video</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body data-page="profile">
   <header class="navbar">
@@ -60,7 +60,7 @@
         </div>
         <div class="metric-card">
           <div class="metric-label">Điểm dáng đánh AI</div>
-          <div class="metric-value" id="statPoseScore">84 / 100</div>
+          <div class="metric-value" id="statPoseScore">—</div>
           <div class="metric-note">Tổng hợp từ YOLOv8 Pose + BiGRU</div>
         </div>
       </div>
@@ -208,6 +208,19 @@
     </div>
   </div>
 
+  <div class="modal-backdrop hidden" id="videoDetailsModal" onclick="closeModalOnBackdrop(event, 'videoDetailsModal')">
+    <div class="modal detail-modal">
+      <div class="panel-header">
+        <div>
+          <h3 id="detailModalTitle">Chi tiết phân tích video</h3>
+          <div class="sub" id="detailModalSub">—</div>
+        </div>
+        <button class="btn-secondary btn-sm" onclick="closeModal('videoDetailsModal')">Đóng</button>
+      </div>
+      <div id="detailModalBody"></div>
+    </div>
+  </div>
+
   <div class="modal-backdrop hidden" id="videoPlayerModal" onclick="closeModalOnBackdrop(event, 'videoPlayerModal')">
     <div class="modal">
       <div class="panel-header">
@@ -219,6 +232,6 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>

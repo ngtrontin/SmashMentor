@@ -1,6 +1,7 @@
-import json
 import csv
+import json
 import math
+import re
 import shutil
 import threading
 import time
@@ -8,28 +9,34 @@ import uuid
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from fastapi.staticfiles import StaticFiles
 
 import cv2
 import numpy as np
+import tensorflow as tf
 import torch
 import torch.nn as nn
-import tensorflow as tf
+import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
 from ultralytics import YOLO
-import uvicorn
 
-# ============================================================
-# CONFIG - EDIT MODEL PATHS FOR YOUR WINDOWS COMPUTER
-# ============================================================
-ROOT = Path(r"C:\Users\ASUS\Documents\CODE\badmintonlab\SmashMentor")
+ROOT = Path(__file__).resolve().parent
 POSE_MODEL_PATH = ROOT / "yolov8n-pose.pt"
-HIT_MODEL_PATH = ROOT  / "hit_detector" / "best_hit_detector.pt"
-CLASSIFIER_DIR = ROOT  / "bfmd_pose_21_5class_no_drop_bigru_v3"
+HIT_MODEL_PATH = ROOT / "hit_detector" / "best_hit_detector.pt"
+CLASSIFIER_DIR = ROOT / "bfmd_pose_21_5class_no_drop_bigru_v3"
 CLASSIFIER_PATH = CLASSIFIER_DIR / "best_model_pose_only_v3.keras"
 CONFIG_PATH = CLASSIFIER_DIR / "config_pose_only_v3.json"
+
+WEB_DIR = ROOT / "web"
+WEB_DIR.mkdir(parents=True, exist_ok=True)
+
+UPLOAD_DIR = ROOT / "uploaded_videos"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+RESULTS_DIR = ROOT / "match_results"
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 HOST = "0.0.0.0"
 PORT = 8000
@@ -44,34 +51,31 @@ MIN_HIT_GAP = 15
 MIN_VALID_RATIO = 0.60
 MIN_KP_CONF = 0.25
 JPEG_QUALITY = 85
-UPLOAD_DIR = Path(__file__).parent / "uploaded_videos"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-# ============================================================
-# GOLDEN-ANGLE SCORING CONFIG
-# ============================================================
-# Point this to the folder created by the BFMD golden-angle preparation script.
-# It must contain golden_angle_reference.csv.
-GOLDEN_DIR = Path(
-    r"C:\\Users\\LENOVO\\Desktop\\SmashVision\\dataset\\bfmd_pose_21_5class_no_drop\\analysis\\golden_angles_pose_only_v3"
-)
-GOLDEN_REFERENCE_PATH = GOLDEN_DIR / "golden_angle_reference.csv"
 
-# Results are grouped by match/session, then by predicted shot class.
-RESULTS_DIR = Path(__file__).parent / "match_results"
-RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+def find_golden_reference_path() -> Path:
+    candidates = [
+        ROOT / "golden_angle_reference.csv",
+        ROOT / "golden_angles_pose_only_v3" / "golden_angle_reference.csv",
+        CLASSIFIER_DIR / "golden_angle_reference.csv",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    found = next(ROOT.rglob("golden_angle_reference.csv"), None)
+    return found if found is not None else candidates[0]
+
+
+GOLDEN_REFERENCE_PATH = find_golden_reference_path()
 
 ANGLE_PHASES = {
-    "before_hit": range(0, 10),  # frames -10 ... -1
-    "hit": [10],                 # frame 0
-    "after_hit": range(11, 21),  # frames +1 ... +10
+    "before_hit": range(0, 10),
+    "hit": [10],
+    "after_hit": range(11, 21),
 }
 ANGLE_MIN_CONF = 0.25
 ANGLE_MIN_VALID_POINTS = 3
 
-# ============================================================
-# APP + SHARED STATE
-# ============================================================
 app = FastAPI(title="SmashVision Offline Video Analysis Server")
 app.add_middleware(
     CORSMiddleware,
@@ -101,9 +105,10 @@ state = {
     "jpeg": None,
     "last_hit": None,
     "error": None,
+    "skip_frames": 0,
+    "skip_ignored_ids": set(),
 }
 
-# Model globals are populated by load_models().
 pose_model = None
 hit_model = None
 classifier = None
@@ -220,14 +225,6 @@ def classify(sequence):
     ]
 
 
-# ============================================================
-# GOLDEN-ANGLE SCORING
-# ============================================================
-# COCO-17 keypoint order used by YOLOv8-Pose and the BFMD pose dataset:
-# 5 L-shoulder, 6 R-shoulder, 7 L-elbow, 8 R-elbow,
-# 9 L-wrist, 10 R-wrist, 11 L-hip, 12 R-hip,
-# 13 L-knee, 14 R-knee, 15 L-ankle, 16 R-ankle.
-
 ANGLE_TRIPLETS = {
     "left_elbow": (5, 7, 9),
     "right_elbow": (6, 8, 10),
@@ -241,7 +238,6 @@ ANGLE_TRIPLETS = {
 
 
 def _angle_3points(a, b, c):
-    """Return the 2D included angle ABC in degrees."""
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
     c = np.asarray(c, dtype=np.float64)
@@ -255,11 +251,6 @@ def _angle_3points(a, b, c):
 
 
 def calculate_frame_angles(pose_flat, image_width, image_height):
-    """
-    pose_flat: 51 features = 17 COCO keypoints * (x_norm, y_norm, confidence).
-    Convert normalized coordinates back to image-pixel proportions before
-    computing angles, so x/y aspect ratio is respected.
-    """
     points = np.asarray(pose_flat, dtype=np.float32).reshape(17, 3)
     xy = points[:, :2].copy()
     conf = points[:, 2]
@@ -273,7 +264,6 @@ def calculate_frame_angles(pose_flat, image_width, image_height):
         else:
             result[name] = _angle_3points(xy[ia], xy[ib], xy[ic])
 
-    # Trunk lean: angle between hip-midpoint -> shoulder-midpoint and vertical.
     required = [5, 6, 11, 12]
     if min(conf[required]) >= ANGLE_MIN_CONF:
         shoulder_mid = (xy[5] + xy[6]) / 2.0
@@ -281,7 +271,6 @@ def calculate_frame_angles(pose_flat, image_width, image_height):
         trunk = shoulder_mid - hip_mid
         norm = np.linalg.norm(trunk)
         if norm > 1e-8:
-            # Image vertical axis; absolute angle from upright.
             vertical = np.array([0.0, -1.0])
             result["trunk_lean"] = float(
                 np.degrees(np.arccos(np.clip(np.dot(trunk, vertical) / norm, -1.0, 1.0)))
@@ -294,59 +283,70 @@ def calculate_frame_angles(pose_flat, image_width, image_height):
     return result
 
 
-def load_golden_reference():
-    """
-    Load the reference table once. Expected columns:
-    class_name, phase, joint, sample_count, mean_deg, std_deg,
-    median_deg, q25_deg, q75_deg, ...
-    """
-    global GOLDEN_REFERENCE, GOLDEN_REFERENCE_LOADED
+def _parse_float(value):
+    try:
+        if value is None or str(value).strip() == "":
+            return float("nan")
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
 
+
+def load_golden_reference(required_strict: bool = False):
+    global GOLDEN_REFERENCE, GOLDEN_REFERENCE_LOADED, GOLDEN_REFERENCE_PATH
+
+    GOLDEN_REFERENCE_PATH = find_golden_reference_path()
     if not GOLDEN_REFERENCE_PATH.exists():
-        raise FileNotFoundError(
-            "Cannot find golden-angle reference CSV: "
-            f"{GOLDEN_REFERENCE_PATH}. Update GOLDEN_DIR in host_server.py."
+        msg = (
+            f"[WARNING] Golden-angle CSV not found at {GOLDEN_REFERENCE_PATH}. "
+            "Server will still run, but golden-angle scoring will be skipped until you place "
+            "golden_angle_reference.csv inside the SmashMentor folder."
         )
+        if required_strict:
+            raise FileNotFoundError(msg)
+        print(msg)
+        GOLDEN_REFERENCE = {}
+        GOLDEN_REFERENCE_LOADED = False
+        return False
 
-    import pandas as pd
-    df = pd.read_csv(GOLDEN_REFERENCE_PATH)
-
-    required = {
+    required_cols = {
         "class_name", "phase", "joint", "median_deg",
-        "std_deg", "q25_deg", "q75_deg"
+        "std_deg", "q25_deg", "q75_deg",
     }
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(
-            "golden_angle_reference.csv is missing columns: "
-            + ", ".join(sorted(missing))
-        )
-
     ref = {}
-    for row in df.to_dict("records"):
-        key = (str(row["class_name"]), str(row["phase"]), str(row["joint"]))
-        ref[key] = {
-            "median": float(row["median_deg"]) if pd.notna(row["median_deg"]) else np.nan,
-            "std": float(row["std_deg"]) if pd.notna(row["std_deg"]) else np.nan,
-            "q25": float(row["q25_deg"]) if pd.notna(row["q25_deg"]) else np.nan,
-            "q75": float(row["q75_deg"]) if pd.notna(row["q75_deg"]) else np.nan,
-            "sample_count": (
-                int(row["sample_count"])
-                if "sample_count" in row and pd.notna(row["sample_count"])
-                else 0
-            ),
-        }
+    with GOLDEN_REFERENCE_PATH.open("r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = set(reader.fieldnames or [])
+        missing = required_cols - fieldnames
+        if missing:
+            raise ValueError(
+                "golden_angle_reference.csv is missing columns: "
+                + ", ".join(sorted(missing))
+            )
+        for row in reader:
+            key = (str(row["class_name"]), str(row["phase"]), str(row["joint"]))
+            sample_val = _parse_float(row.get("sample_count"))
+            ref[key] = {
+                "median": _parse_float(row.get("median_deg")),
+                "std": _parse_float(row.get("std_deg")),
+                "q25": _parse_float(row.get("q25_deg")),
+                "q75": _parse_float(row.get("q75_deg")),
+                "sample_count": int(sample_val) if np.isfinite(sample_val) else 0,
+            }
 
     if not ref:
-        raise ValueError("Golden-angle reference CSV contains no usable rows.")
+        print("[WARNING] Golden-angle reference CSV contains no usable rows.")
+        GOLDEN_REFERENCE = {}
+        GOLDEN_REFERENCE_LOADED = False
+        return False
 
     GOLDEN_REFERENCE = ref
     GOLDEN_REFERENCE_LOADED = True
     print(f"Loaded {len(ref)} golden-angle reference entries from {GOLDEN_REFERENCE_PATH}")
+    return True
 
 
 def _phase_angle_medians(sequence, width, height):
-    """Calculate one median angle per joint for each of the 3 stroke phases."""
     per_frame = [
         calculate_frame_angles(frame, width, height)
         for frame in sequence
@@ -367,16 +367,31 @@ def _phase_angle_medians(sequence, width, height):
 
 
 def score_against_golden_angles(sequence, predicted_class, width, height):
-    """
-    Compare each phase/joint median with the BFMD reference for the predicted class.
-    Per-joint score = 100 * exp(-0.5 * z^2), where z is robust deviation from
-    reference median. This measures similarity to BFMD examples, not an
-    absolute or medically validated ideal-technique score.
-    """
-    if not GOLDEN_REFERENCE_LOADED:
-        load_golden_reference()
-
     phase_angles = _phase_angle_medians(sequence, width, height)
+    formatted_angles = {
+        phase: {
+            joint: round(value, 2) if value is not None else None
+            for joint, value in joints.items()
+        }
+        for phase, joints in phase_angles.items()
+    }
+
+    if not GOLDEN_REFERENCE_LOADED:
+        load_golden_reference(required_strict=False)
+
+    if not GOLDEN_REFERENCE_LOADED:
+        return {
+            "scoring_method": "golden_angle_reference.csv not loaded",
+            "predicted_class": predicted_class,
+            "overall_score": None,
+            "phase_scores": {"before_hit": None, "hit": None, "after_hit": None},
+            "joint_details": [],
+            "angles_by_phase": formatted_angles,
+            "score_interpretation": (
+                "Joint angles were extracted, but golden_angle_reference.csv was not found."
+            ),
+        }
+
     details = []
     phase_scores = {}
 
@@ -390,11 +405,10 @@ def score_against_golden_angles(sequence, predicted_class, width, height):
             if ref is None or not np.isfinite(ref["median"]):
                 continue
 
-            # Prefer IQR-derived robust sigma; fall back to standard deviation.
             iqr_sigma = (ref["q75"] - ref["q25"]) / 1.349
             sigma = iqr_sigma if np.isfinite(iqr_sigma) and iqr_sigma > 1e-6 else ref["std"]
             if not np.isfinite(sigma) or sigma < 1e-6:
-                sigma = 8.0  # conservative 8-degree floor for near-constant references
+                sigma = 8.0
 
             deviation = float(actual - ref["median"])
             z = abs(deviation) / max(float(sigma), 5.0)
@@ -424,13 +438,7 @@ def score_against_golden_angles(sequence, predicted_class, width, height):
         "overall_score": overall,
         "phase_scores": phase_scores,
         "joint_details": details,
-        "angles_by_phase": {
-            phase: {
-                joint: round(value, 2) if value is not None else None
-                for joint, value in joints.items()
-            }
-            for phase, joints in phase_angles.items()
-        },
+        "angles_by_phase": formatted_angles,
         "score_interpretation": (
             "Similarity score against BFMD reference-angle distributions; "
             "not a universal optimal-technique or injury-risk score."
@@ -449,7 +457,6 @@ def create_match_result_folder(video_path, session_id):
 
 
 def save_hit_result(match_folder, hit_event):
-    """Save each detected stroke under its predicted-class folder."""
     class_name = hit_event["predictions"][0]["class"]
     class_folder = match_folder / class_name
     class_folder.mkdir(parents=True, exist_ok=True)
@@ -459,7 +466,7 @@ def save_hit_result(match_folder, hit_event):
     json_path = class_folder / f"{filename}.json"
     json_path.write_text(
         json.dumps(hit_event, ensure_ascii=False, indent=2),
-        encoding="utf-8"
+        encoding="utf-8",
     )
 
     score = hit_event.get("score", {})
@@ -487,16 +494,130 @@ def save_hit_result(match_folder, hit_event):
     return str(json_path)
 
 
+def find_match_result_folders(video_filename: str):
+    safe_name = Path(video_filename).name
+    safe_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(safe_name).stem)[:50]
+    matched = []
+    if not RESULTS_DIR.exists():
+        return matched
+    for folder in sorted(RESULTS_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if not folder.is_dir():
+            continue
+        summary_file = folder / "match_summary.json"
+        if summary_file.exists():
+            try:
+                summary = json.loads(summary_file.read_text(encoding="utf-8"))
+                if summary.get("video_name") == safe_name:
+                    matched.append(folder)
+                    continue
+            except Exception:
+                pass
+        if safe_stem and f"_{safe_stem}_" in folder.name:
+            matched.append(folder)
+    return matched
+
+
+def read_video_analysis_details(video_filename: str):
+    safe_name = Path(video_filename).name
+    folders = find_match_result_folders(safe_name)
+    if not folders:
+        return {
+            "found": False,
+            "video_name": safe_name,
+            "total_hits": 0,
+            "stroke_counts": {c: 0 for c in CLASS_NAMES},
+            "avg_overall_score": None,
+            "phase_averages": {"before_hit": None, "hit": None, "after_hit": None},
+            "hits": [],
+        }
+
+    latest_folder = folders[0]
+    hits = []
+    for class_name in CLASS_NAMES:
+        class_dir = latest_folder / class_name
+        if not class_dir.is_dir():
+            continue
+        for jf in sorted(class_dir.glob("hit_*.json")):
+            try:
+                data = json.loads(jf.read_text(encoding="utf-8"))
+                hits.append(data)
+            except Exception:
+                continue
+
+    hits.sort(key=lambda item: (item.get("hit_number", 0), item.get("frame", 0)))
+    stroke_counts = {c: 0 for c in CLASS_NAMES}
+    overall_scores = []
+    phase_buckets = {"before_hit": [], "hit": [], "after_hit": []}
+    compact_hits = []
+
+    for h in hits:
+        stroke = h.get("stroke") or (h.get("predictions") or [{}])[0].get("class") or "smash"
+        if stroke in stroke_counts:
+            stroke_counts[stroke] += 1
+        conf = h.get("confidence")
+        if conf is None:
+            conf = (h.get("predictions") or [{}])[0].get("confidence", 0.0)
+
+        score_obj = h.get("score") or {}
+        overall = score_obj.get("overall_score", h.get("overall_score"))
+        if overall is not None:
+            overall_scores.append(float(overall))
+
+        p_scores = score_obj.get("phase_scores") or {}
+        for phase_key in phase_buckets:
+            val = p_scores.get(phase_key)
+            if val is not None:
+                phase_buckets[phase_key].append(float(val))
+
+        joint_details = score_obj.get("joint_details") or []
+        worst_joints = sorted(
+            [j for j in joint_details if j.get("score") is not None],
+            key=lambda j: j.get("score", 100.0),
+        )[:3]
+
+        compact_hits.append({
+            "hit_number": h.get("hit_number"),
+            "frame": h.get("frame"),
+            "timestamp_seconds": h.get("timestamp_seconds"),
+            "stroke": stroke,
+            "confidence": round(float(conf), 4),
+            "overall_score": round(float(overall), 2) if overall is not None else None,
+            "phase_scores": p_scores,
+            "worst_joints": worst_joints,
+        })
+
+    return {
+        "found": True,
+        "video_name": safe_name,
+        "result_folder": latest_folder.name,
+        "total_hits": len(compact_hits),
+        "stroke_counts": stroke_counts,
+        "avg_overall_score": round(float(np.mean(overall_scores)), 2) if overall_scores else None,
+        "phase_averages": {
+            k: round(float(np.mean(v)), 2) if v else None
+            for k, v in phase_buckets.items()
+        },
+        "hits": compact_hits,
+    }
+
+
 def clear_temporal_state(history, candidate_state):
     history.clear()
     candidate_state["streak"] = 0
 
 
+def should_skip_until_id_change(tracked: dict, ignored_ids: set) -> bool:
+    if not ignored_ids:
+        return False
+    current_ids = set(tracked.keys())
+    if not current_ids:
+        return True
+    return current_ids.issubset(ignored_ids)
+
+
 def make_detections(result):
     detections, tracked = [], {}
-    if (
-        result.boxes is None or result.boxes.id is None or result.keypoints is None
-    ):
+    if result.boxes is None or result.boxes.id is None or result.keypoints is None:
         return detections, tracked
     ids = result.boxes.id.int().cpu().tolist()
     boxes = result.boxes.xyxy.cpu().numpy()
@@ -511,13 +632,22 @@ def make_detections(result):
     return detections, tracked
 
 
-def encode_annotated_frame(frame, detections, target_id=None):
+def encode_annotated_frame(frame, detections, target_id=None, ignored_ids=None):
+    ignored_ids = ignored_ids or set()
     output = frame.copy()
     for item in detections:
         x1, y1, x2, y2 = item["box"]
-        is_target = target_id is not None and item["track_id"] == target_id
-        color = (0, 220, 0) if is_target else (255, 170, 0)
-        label = f"TARGET ID {target_id}" if is_target else f"ID {item['track_id']}"
+        tid = item["track_id"]
+        is_target = target_id is not None and tid == target_id
+        if is_target:
+            color = (0, 220, 0)
+            label = f"TARGET ID {target_id}"
+        elif tid in ignored_ids:
+            color = (160, 160, 160)
+            label = f"ID {tid} (skipped)"
+        else:
+            color = (255, 170, 0)
+            label = f"ID {tid}"
         cv2.rectangle(output, (x1, y1), (x2, y2), color, 2)
         cv2.putText(output, label, (x1, max(22, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
     ok, encoded = cv2.imencode(".jpg", output, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
@@ -525,7 +655,9 @@ def encode_annotated_frame(frame, detections, target_id=None):
 
 
 def publish_selection_frame(frame, detections, reason):
-    jpeg = encode_annotated_frame(frame, detections)
+    with state_lock:
+        ignored_ids = set(state.get("skip_ignored_ids", set()))
+    jpeg = encode_annotated_frame(frame, detections, ignored_ids=ignored_ids)
     with selection_condition:
         state["phase"] = "waiting_selection"
         state["selection_required"] = True
@@ -535,12 +667,10 @@ def publish_selection_frame(frame, detections, reason):
         state["jpeg"] = jpeg
         state["event"] = reason
         selection_condition.notify_all()
-        # Wait here: the video reader does not advance until a player is selected.
         while state["phase"] == "waiting_selection" and state["target_id"] is None:
             selection_condition.wait(timeout=0.5)
         if state["phase"] == "stopping":
             return None
-        # -1 is the explicit "advance one frame" signal from the web UI.
         if state["target_id"] is None:
             return -1
         return state["target_id"]
@@ -548,8 +678,6 @@ def publish_selection_frame(frame, detections, reason):
 
 def process_video(video_path: Path, session_id: str):
     history = deque(maxlen=max(hit_window, POSE_FRAMES))
-    # Keep raw pose windows separately so the 21-frame scoring window can be
-    # centered on the detected hit (same alignment as BFMD training windows).
     pose_buffer = deque(maxlen=120)
     pending_hit = None
     match_folder = create_match_result_folder(video_path, session_id)
@@ -558,6 +686,7 @@ def process_video(video_path: Path, session_id: str):
     last_hit_frame = -10**9
     frame_no = 0
     current_target_id = None
+    has_selected_once = False
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -570,9 +699,10 @@ def process_video(video_path: Path, session_id: str):
         state["processed_frames"] = 0
         state["progress"] = 0.0
         state["phase"] = "processing"
+        state["skip_frames"] = 0
+        state["skip_ignored_ids"] = set()
         state["event"] = "Video uploaded. Starting frame-by-frame AI analysis..."
 
-    # New video: start a clean ByteTrack session.
     try:
         predictor = getattr(pose_model, "predictor", None)
         trackers = getattr(predictor, "trackers", None)
@@ -591,6 +721,17 @@ def process_video(video_path: Path, session_id: str):
         if not ok:
             break
         frame_no += 1
+
+        with state_lock:
+            skip_now = state["skip_frames"] > 0
+            if skip_now:
+                state["skip_frames"] -= 1
+                state["processed_frames"] = frame_no
+                state["progress"] = round((frame_no / total_frames) * 100, 2) if total_frames else 0.0
+                state["event"] = f"Skipping frames... ({frame_no}/{total_frames})"
+        if skip_now:
+            continue
+
         height, width = frame.shape[:2]
 
         result = pose_model.track(
@@ -608,38 +749,72 @@ def process_video(video_path: Path, session_id: str):
             state["processed_frames"] = frame_no
             state["progress"] = round((frame_no / total_frames) * 100, 2) if total_frames else 0.0
             state["detections"] = detections
+            ignored_ids = set(state["skip_ignored_ids"])
 
-        # Initial selection or re-selection after target loss.
         if current_target_id is None:
-            reason = "SELECT A PLAYER TO START ANALYSIS" if frame_no == 1 else "TARGET LOST - SELECT A PLAYER TO CONTINUE"
+            if not detections:
+                with state_lock:
+                    state["phase"] = "processing"
+                    state["selection_required"] = False
+                    state["target_id"] = None
+                    state["event"] = f"Frame {frame_no}: No player detected, auto-skipping..."
+                continue
+            if should_skip_until_id_change(tracked, ignored_ids):
+                with state_lock:
+                    state["phase"] = "processing"
+                    state["selection_required"] = False
+                    state["target_id"] = None
+                    state["event"] = (
+                        f"Frame {frame_no}: Auto-skipping unchanged IDs {sorted(tracked.keys())} "
+                        "(waiting for new ID)..."
+                    )
+                continue
+            reason = (
+                "SELECT A PLAYER TO START ANALYSIS"
+                if not has_selected_once
+                else "ID CHANGED - SELECT A PLAYER OR SKIP"
+                if ignored_ids
+                else "TARGET LOST - SELECT A PLAYER OR SKIP"
+            )
             selected = publish_selection_frame(frame, detections, reason)
             if selected is None:
                 break
             if selected == -1:
                 continue
             current_target_id = selected
+            has_selected_once = True
+            with state_lock:
+                state["skip_ignored_ids"] = set()
             clear_temporal_state(history, candidate_state)
             last_hit_frame = -10**9
 
         target_item = tracked.get(current_target_id)
         if target_item is None:
-            # Pause at this exact frame. Do not advance or silently switch to the opponent.
             clear_temporal_state(history, candidate_state)
+            pending_hit = None
             current_target_id = None
+            if not detections:
+                with state_lock:
+                    state["phase"] = "processing"
+                    state["selection_required"] = False
+                    state["target_id"] = None
+                    state["event"] = f"Frame {frame_no}: No player detected, auto-skipping..."
+                continue
             selected = publish_selection_frame(
-                frame, detections, "TARGET LOST - SELECT A PLAYER TO CONTINUE"
+                frame, detections, "TARGET LOST - SELECT A PLAYER OR SKIP"
             )
             if selected is None:
                 break
             if selected == -1:
                 continue
             current_target_id = selected
+            has_selected_once = True
+            with state_lock:
+                state["skip_ignored_ids"] = set()
             clear_temporal_state(history, candidate_state)
             last_hit_frame = -10**9
             target_item = tracked.get(current_target_id)
             if target_item is None:
-                # Should not happen because the API only accepts visible IDs; safely retry
-                # selection on the same frame if the tracker changed between requests.
                 current_target_id = None
                 continue
 
@@ -687,8 +862,6 @@ def process_video(video_path: Path, session_id: str):
             else:
                 candidate_state["streak"] = 0
 
-            # The first positive frame is treated as the hit center. Wait for
-            # 10 post-hit frames before classifying/scoring the centered window.
             if (
                 candidate_state["streak"] >= CONFIRM_FRAMES
                 and len(history) >= POSE_FRAMES
@@ -704,8 +877,6 @@ def process_video(video_path: Path, session_id: str):
                 candidate_state["streak"] = 0
                 history.clear()
 
-        # Process a confirmed hit only after the full centered 21-frame window
-        # (10 before + hit frame + 10 after) has been collected.
         if pending_hit is not None and frame_no >= pending_hit["frame"] + 10:
             first_frame = pending_hit["frame"] - 10
             last_frame = pending_hit["frame"] + 10
@@ -718,6 +889,7 @@ def process_video(video_path: Path, session_id: str):
                 )
                 predictions = classify(pose_sequence)
                 predicted_class = predictions[0]["class"]
+                predicted_conf = float(predictions[0]["confidence"])
                 score_result = score_against_golden_angles(
                     pose_sequence, predicted_class, width, height
                 )
@@ -730,6 +902,9 @@ def process_video(video_path: Path, session_id: str):
                     ),
                     "target_id": pending_hit["target_id"],
                     "hit_probability": pending_hit["hit_probability"],
+                    "stroke": predicted_class,
+                    "confidence": predicted_conf,
+                    "overall_score": score_result.get("overall_score"),
                     "predictions": predictions,
                     "score": score_result,
                     "pose_window_frames": [first_frame, last_frame],
@@ -739,7 +914,7 @@ def process_video(video_path: Path, session_id: str):
                 with state_lock:
                     state["last_hit"] = hit_event
                     state["event"] = (
-                        f"Hit detected: {predicted_class} | "
+                        f"Hit detected: {predicted_class} ({predicted_conf * 100:.1f}%) | "
                         f"Golden-angle score: {score_result['overall_score']}"
                     )
                 print("[HIT]", json.dumps(hit_event, ensure_ascii=False))
@@ -756,7 +931,6 @@ def process_video(video_path: Path, session_id: str):
                     )
             pending_hit = None
 
-        # During normal inference, the web UI shows a processing screen, not live video.
         with state_lock:
             state["phase"] = "processing"
             state["selection_required"] = False
@@ -775,12 +949,14 @@ def process_video(video_path: Path, session_id: str):
     }
     (match_folder / "match_summary.json").write_text(
         json.dumps(match_summary, ensure_ascii=False, indent=2),
-        encoding="utf-8"
+        encoding="utf-8",
     )
     with state_lock:
         if state["session_id"] == session_id and state["phase"] != "stopping":
             state["phase"] = "completed"
             state["selection_required"] = False
+            state["skip_frames"] = 0
+            state["skip_ignored_ids"] = set()
             state["event"] = "Video analysis completed."
             state["progress"] = 100.0
             state["target_id"] = current_target_id
@@ -796,11 +972,19 @@ def processing_entry(video_path: Path, session_id: str):
             state["error"] = str(exc)
             state["event"] = f"Processing error: {exc}"
             state["selection_required"] = False
+            state["skip_frames"] = 0
+            state["skip_ignored_ids"] = set()
 
 
 @app.get("/")
 def home():
-   return HTMLResponse((Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8"))
+    web_index = WEB_DIR / "index.html"
+    fallback_index = ROOT / "index.html"
+    target = web_index if web_index.exists() else fallback_index
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="index.html not found.")
+    return HTMLResponse(target.read_text(encoding="utf-8"))
+
 
 @app.get("/api/status")
 def get_status():
@@ -822,6 +1006,8 @@ def get_status():
             "detections": state["detections"],
             "last_hit": state["last_hit"],
             "error": state["error"],
+            "golden_reference_loaded": GOLDEN_REFERENCE_LOADED,
+            "skip_ignored_ids": sorted(state["skip_ignored_ids"]),
         }
 
 
@@ -841,7 +1027,14 @@ def pi_command():
 @app.post("/api/start")
 def start_recording():
     with state_lock:
-        if state["phase"] in {"recording_starting", "recording", "waiting_upload", "uploading", "processing", "waiting_selection"}:
+        if state["phase"] in {
+            "recording_starting",
+            "recording",
+            "waiting_upload",
+            "uploading",
+            "processing",
+            "waiting_selection",
+        }:
             raise HTTPException(status_code=409, detail="A session is already running.")
         state.update({
             "phase": "recording_starting",
@@ -861,6 +1054,8 @@ def start_recording():
             "jpeg": None,
             "last_hit": None,
             "error": None,
+            "skip_frames": 0,
+            "skip_ignored_ids": set(),
         })
         sid = state["session_id"]
     return {"ok": True, "session_id": sid, "message": "Recording requested on Raspberry Pi."}
@@ -875,6 +1070,27 @@ def stop_recording():
         state["phase"] = "waiting_upload"
         state["event"] = "Stop requested. Waiting for Raspberry Pi to close and upload the video..."
     return {"ok": True, "message": "Stop requested. Raspberry Pi will upload the completed video."}
+
+
+@app.post("/api/reset")
+def reset_session():
+    with selection_condition:
+        state.update({
+            "phase": "idle",
+            "event": "Session reset. Ready for new recording or web upload.",
+            "session_id": None,
+            "recording_requested": False,
+            "target_id": None,
+            "selection_required": False,
+            "selection_reason": None,
+            "detections": [],
+            "jpeg": None,
+            "error": None,
+            "skip_frames": 0,
+            "skip_ignored_ids": set(),
+        })
+        selection_condition.notify_all()
+    return {"ok": True}
 
 
 @app.post("/api/upload")
@@ -905,94 +1121,68 @@ async def upload_video(session_id: str = Form(...), file: UploadFile = File(...)
         await file.close()
 
     with state_lock:
-        state["video_name"] = safe_name
+        state["video_name"] = destination.name
         state["video_path"] = str(destination)
         state["phase"] = "processing"
+        state["skip_frames"] = 0
+        state["skip_ignored_ids"] = set()
         state["event"] = "Video uploaded. Preparing AI analysis..."
         sid = state["session_id"]
 
     global processing_thread
     processing_thread = threading.Thread(target=processing_entry, args=(destination, sid), daemon=True)
     processing_thread.start()
-    return {"ok": True, "message": "Video uploaded. AI processing started."}
+    return {"ok": True, "filename": destination.name, "message": "Video uploaded. AI processing started."}
 
-
-@app.post("/api/target/{track_id}")
-def select_target(track_id: int):
-    with selection_condition:
-        if state["phase"] != "waiting_selection" or not state["selection_required"]:
-            raise HTTPException(status_code=409, detail="The server is not waiting for target selection.")
-        visible_ids = {int(x["track_id"]) for x in state["detections"]}
-        if track_id not in visible_ids:
-            raise HTTPException(status_code=404, detail="Selected player is not visible in the paused frame.")
-        state["target_id"] = track_id
-        state["selection_required"] = False
-        state["selection_reason"] = None
-        state["phase"] = "processing"
-        state["event"] = f"Target ID {track_id} selected. Resuming video analysis..."
-        selection_condition.notify_all()
-    return {"ok": True, "target_id": track_id}
-
-
-@app.post("/api/skip-frame")
-def skip_paused_frame():
-    # Use only when the paused frame contains no visible player to select.
-    with selection_condition:
-        if state["phase"] != "waiting_selection":
-            raise HTTPException(status_code=409, detail="Server is not paused for selection.")
-        state["event"] = "Skipping this frame to search for visible players..."
-        state["phase"] = "processing"
-        state["selection_required"] = False
-        state["target_id"] = None
-        selection_condition.notify_all()
-    return {"ok": True}
-
-
-@app.get("/api/selection-frame.jpg")
-def selection_frame():
-    with state_lock:
-        data = state["jpeg"] if state["selection_required"] else None
-    if data is None:
-        return Response(status_code=204)
-    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
-
-WEB_DIR = Path(__file__).parent / "web"
-UPLOAD_DIR = Path(__file__).parent / "uploaded_videos"
-UPLOAD_DIR.mkdir(exist_ok=True)
-
-@app.get("/api/videos")
-def list_uploaded_videos():
-    items = []
-    for f in sorted(UPLOAD_DIR.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True):
-        stat = f.stat()
-        items.append({
-            "filename": f.name,
-            "size_mb": round(stat.st_size / (1024 * 1024), 2),
-            "url": f"/uploaded_videos/{f.name}",
-        })
-    return {"videos": items}
-import re
-import shutil
-from datetime import datetime
 
 @app.post("/api/upload-video")
 async def upload_web_video(
     file: UploadFile = File(...),
     title: str = Form(""),
 ):
+    with state_lock:
+        if state["phase"] in {
+            "recording_starting",
+            "recording",
+            "uploading",
+            "processing",
+            "waiting_selection",
+        }:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A session is already running (phase={state['phase']}).",
+            )
+        sid = uuid.uuid4().hex
+        state["phase"] = "uploading"
+        state["session_id"] = sid
+        state["recording_requested"] = False
+        state["skip_frames"] = 0
+        state["skip_ignored_ids"] = set()
+        state["event"] = "Receiving uploaded video from web browser..."
+
     safe_base = re.sub(r"[^a-zA-Z0-9_-]+", "_", title.strip())[:40] or "web_upload"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{safe_base}_{stamp}.mp4"
+    suffix = Path(file.filename or "video.mp4").suffix.lower() or ".mp4"
+    filename = f"{safe_base}_{stamp}{suffix}"
     save_path = UPLOAD_DIR / filename
 
-    with save_path.open("wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    try:
+        with save_path.open("wb") as output:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                output.write(chunk)
+    except Exception:
+        save_path.unlink(missing_ok=True)
+        with state_lock:
+            state["phase"] = "idle"
+            state["event"] = "Web upload failed."
+        raise
+    finally:
+        await file.close()
 
     with state_lock:
-        if state["phase"] in {"recording_starting", "recording", "waiting_upload", "uploading", "processing", "waiting_selection"}:
-            save_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=409, detail="A session is already running.")
-        sid = uuid.uuid4().hex
         state.update({
             "phase": "processing",
             "event": "Video uploaded from web. Starting AI analysis...",
@@ -1011,6 +1201,8 @@ async def upload_web_video(
             "jpeg": None,
             "last_hit": None,
             "error": None,
+            "skip_frames": 0,
+            "skip_ignored_ids": set(),
         })
 
     global processing_thread
@@ -1027,10 +1219,121 @@ async def upload_web_video(
         "message": "Video uploaded. AI analysis started.",
     }
 
+
+@app.post("/api/target/{track_id}")
+def select_target(track_id: int):
+    with selection_condition:
+        if state["phase"] != "waiting_selection" or not state["selection_required"]:
+            raise HTTPException(status_code=409, detail="The server is not waiting for target selection.")
+        visible_ids = {int(x["track_id"]) for x in state["detections"]}
+        if track_id not in visible_ids:
+            raise HTTPException(status_code=404, detail="Selected player is not visible in the paused frame.")
+        state["target_id"] = track_id
+        state["selection_required"] = False
+        state["selection_reason"] = None
+        state["skip_frames"] = 0
+        state["skip_ignored_ids"] = set()
+        state["phase"] = "processing"
+        state["event"] = f"Target ID {track_id} selected. Resuming video analysis..."
+        selection_condition.notify_all()
+    return {"ok": True, "target_id": track_id}
+
+
+@app.post("/api/skip-frame")
+def skip_paused_frame(count: int = 1, mode: str = "id_change"):
+    with selection_condition:
+        if state["phase"] != "waiting_selection":
+            raise HTTPException(status_code=409, detail="Server is not paused for selection.")
+        if mode == "id_change" and int(count) <= 1:
+            visible_ids = {int(x["track_id"]) for x in state["detections"]}
+            state["skip_ignored_ids"] = set(state.get("skip_ignored_ids", set())) | visible_ids
+            state["skip_frames"] = 0
+            ignored_list = sorted(state["skip_ignored_ids"])
+            state["event"] = (
+                f"Skipping frames while only IDs {ignored_list} are visible "
+                "(waiting for ID change)..."
+            )
+        else:
+            skip_count = max(1, min(int(count), 300))
+            state["skip_ignored_ids"] = set()
+            state["skip_frames"] = skip_count - 1
+            state["event"] = f"Skipping {skip_count} frame(s)..."
+        state["phase"] = "processing"
+        state["selection_required"] = False
+        state["target_id"] = None
+        selection_condition.notify_all()
+        ignored_list = sorted(state["skip_ignored_ids"])
+    return {"ok": True, "ignored_ids": ignored_list}
+
+
+@app.get("/api/selection-frame.jpg")
+def selection_frame():
+    with state_lock:
+        data = state["jpeg"] if state["selection_required"] else None
+    if data is None:
+        return Response(status_code=204)
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/videos")
+def list_uploaded_videos():
+    items = []
+    video_files = sorted(
+        [p for p in UPLOAD_DIR.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mov", ".avi", ".mkv"}],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for f in video_files:
+        stat = f.stat()
+        items.append({
+            "filename": f.name,
+            "size_mb": round(stat.st_size / (1024 * 1024), 2),
+            "modified": datetime.fromtimestamp(stat.st_mtime).strftime("%d/%m/%Y %H:%M"),
+            "url": f"/uploaded_videos/{f.name}",
+        })
+    return {"videos": items}
+
+
+@app.get("/api/videos/{filename}/details")
+def get_video_details(filename: str):
+    return read_video_analysis_details(filename)
+
+
+@app.delete("/api/videos/{filename}")
+def delete_video_and_data(filename: str):
+    safe_name = Path(filename).name
+    with state_lock:
+        active_phases = {"uploading", "processing", "waiting_selection"}
+        if state["video_name"] == safe_name and state["phase"] in active_phases:
+            raise HTTPException(
+                status_code=409,
+                detail="Video này đang được AI phân tích. Hãy chờ hoàn tất hoặc reset trước khi gỡ.",
+            )
+
+    deleted_video = False
+    video_path = UPLOAD_DIR / safe_name
+    if video_path.exists() and video_path.is_file():
+        video_path.unlink()
+        deleted_video = True
+
+    deleted_folders = []
+    for folder in find_match_result_folders(safe_name):
+        shutil.rmtree(folder, ignore_errors=True)
+        deleted_folders.append(folder.name)
+
+    return {
+        "ok": True,
+        "filename": safe_name,
+        "deleted_video": deleted_video,
+        "deleted_result_folders": deleted_folders,
+    }
+
+
 app.mount("/uploaded_videos", StaticFiles(directory=UPLOAD_DIR), name="uploaded_videos")
 app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
 
+
 if __name__ == "__main__":
     load_models()
-    load_golden_reference()
+    load_golden_reference(required_strict=False)
     uvicorn.run(app, host=HOST, port=PORT, log_level="info")

@@ -633,9 +633,10 @@ th {
   background: var(--panel-alt);
   border: 1px solid var(--border-soft);
   border-radius: 12px;
-  overflow: hidden;
+  overflow: visible;
   display: flex;
   flex-direction: column;
+  position: relative;
 }
 
 .video-thumb {
@@ -646,6 +647,8 @@ th {
   justify-content: center;
   position: relative;
   border-bottom: 1px solid var(--border-soft);
+  border-radius: 11px 11px 0 0;
+  overflow: hidden;
 }
 
 .video-thumb video {
@@ -748,4 +751,101 @@ th {
   .form-row {
     grid-template-columns: 1fr;
   }
+}
+
+.video-title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.card-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.menu-trigger {
+  background: #1e293b;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  width: 34px;
+  height: 30px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.menu-trigger:hover {
+  background: #27364c;
+  border-color: var(--accent);
+}
+
+.card-dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 220px;
+  background: #172334;
+  border: 1px solid #355070;
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dropdown-item {
+  width: 100%;
+  background: transparent;
+  color: var(--text);
+  justify-content: flex-start;
+  text-align: left;
+  padding: 9px 11px;
+  font-size: 13px;
+  font-weight: 600;
+  border-radius: 7px;
+}
+
+.dropdown-item:hover {
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.dropdown-item.danger {
+  color: var(--red-soft);
+}
+
+.dropdown-item.danger:hover {
+  background: rgba(220, 38, 38, 0.18);
+}
+
+.detail-modal {
+  max-width: 860px;
+}
+
+.detail-section {
+  margin-top: 16px;
+}
+
+.detail-section h4 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  color: #cbd5e1;
+}
+
+.joint-tag {
+  display: inline-block;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #1a293d;
+  border: 1px solid #2e435e;
+  margin: 2px 4px 2px 0;
+  color: #cbd5e1;
 }

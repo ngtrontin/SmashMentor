@@ -6,11 +6,37 @@ const MOCK_VIDEO_IDS = new Set(['v1', 'v2']);
 const MOCK_FILENAMES = new Set(['session_rally_01.mp4', 'session_rally_02.mp4']);
 
 const STROKE_LABELS = {
-  smash: { name: 'Smash (Đập cầu)', color: '#f87171', tip: 'Mở vai sâu, xoay hông trước khi gập cổ tay và bắt cầu ở điểm cao nhất.' },
-  drive: { name: 'Drive (Tạt cầu)', color: '#38bdf8', tip: 'Giữ vợt trước mặt, thu gọn biên độ vung tay để tăng tốc độ phản tạt.' },
-  net_shot: { name: 'Net Shot (Bỏ nhỏ)', color: '#4ade80', tip: 'Chùng gối thấp, bước chân thuận dứt khoát và giữ cổ tay mềm khi chạm cầu.' },
-  lift: { name: 'Lift (Phông / Lốp)', color: '#fbbf24', tip: 'Đẩy lực từ chân sau lên cẳng tay để đưa cầu sâu về cuối sân đối phương.' },
-  block: { name: 'Block (Chặn cầu)', color: '#a78bfa', tip: 'Hạ trọng tâm rộng bằng vai, mở mặt vợt ổn định để triệt tiêu lực đập.' }
+  smash: { name: 'Smash (Đập cầu)', color: '#f87171' },
+  drive: { name: 'Drive (Tạt cầu)', color: '#38bdf8' },
+  net_shot: { name: 'Net Shot (Bỏ nhỏ)', color: '#4ade80' },
+  lift: { name: 'Lift (Phông / Lốp)', color: '#fbbf24' },
+  block: { name: 'Block (Chặn cầu)', color: '#a78bfa' }
+};
+
+const OLD_STATIC_TIPS = new Set([
+  'Mở vai sâu, xoay hông trước khi gập cổ tay và bắt cầu ở điểm cao nhất.',
+  'Giữ vợt trước mặt, thu gọn biên độ vung tay để tăng tốc độ phản tạt.',
+  'Chùng gối thấp, bước chân thuận dứt khoát và giữ cổ tay mềm khi chạm cầu.',
+  'Đẩy lực từ chân sau lên cẳng tay để đưa cầu sâu về cuối sân đối phương.',
+  'Hạ trọng tâm rộng bằng vai, mở mặt vợt ổn định để triệt tiêu lực đập.'
+]);
+
+const JOINT_LABELS = {
+  left_elbow: 'Khuỷu tay trái',
+  right_elbow: 'Khuỷu tay phải',
+  left_shoulder: 'Vai trái',
+  right_shoulder: 'Vai phải',
+  left_hip: 'Hông trái',
+  right_hip: 'Hông phải',
+  left_knee: 'Gối trái',
+  right_knee: 'Gối phải',
+  trunk_lean: 'Độ nghiêng thân'
+};
+
+const PHASE_LABELS = {
+  before_hit: 'Trước đánh',
+  hit: 'Lúc đánh',
+  after_hit: 'Sau đánh'
 };
 
 function createDefaultData() {
@@ -244,6 +270,7 @@ function demoLogin() {
 let latest = { detections: [] };
 let lastSavedHitKey = '';
 let lastSavedVideoName = '';
+let lastSelectionKey = '';
 
 async function api(url, method = 'GET') {
   const r = await fetch(url, { method });
@@ -285,9 +312,11 @@ async function stopSession() {
   }
 }
 
-async function skipFrame() {
+async function skipFrame(count = 1) {
   try {
-    await api('/api/skip-frame', 'POST');
+    lastSelectionKey = '';
+    await api(`/api/skip-frame?count=${encodeURIComponent(count)}`, 'POST');
+    refreshDashboard();
   } catch (e) {
     alert(e.message);
   }
@@ -307,7 +336,9 @@ async function pickTarget(e) {
     const [x1, y1, x2, y2] = d.box;
     if (px >= x1 && px <= x2 && py >= y1 && py <= y2) {
       try {
+        lastSelectionKey = '';
         await api('/api/target/' + d.track_id, 'POST');
+        refreshDashboard();
       } catch (err) {
         alert(err.message);
       }
@@ -316,15 +347,154 @@ async function pickTarget(e) {
   }
 }
 
+function evaluateJointTechnique(joint, deviationDeg, phase) {
+  const dev = Number(deviationDeg);
+  const absDev = Math.abs(dev);
+  if (absDev < 5) return null;
+
+  if (joint === 'left_elbow' || joint === 'right_elbow') {
+    if (phase === 'hit') {
+      return dev < 0
+        ? 'tay gập hơi sớm, còn thiếu lực duỗi'
+        : 'tay duỗi hơi quá thẳng lúc chạm cầu';
+    }
+    if (phase === 'before_hit') {
+      return dev < 0 ? 'vung vợt hơi khép tay' : 'mở khuỷu tay hơi rộng';
+    }
+    return dev < 0 ? 'thu tay hơi gấp sau cú đánh' : 'duỗi tay theo đà hơi quá mức';
+  }
+
+  if (joint === 'left_shoulder' || joint === 'right_shoulder') {
+    if (phase === 'before_hit') {
+      return dev < 0 ? 'mở vai còn hơi hẹp, thiếu đà' : 'mở vai hơi quá trớn';
+    }
+    return dev < 0 ? 'vai thu hơi sớm, chưa hết lực' : 'vai mở rộng hơi quá đà';
+  }
+
+  if (joint === 'trunk_lean') {
+    if (phase === 'hit') {
+      return dev < 0 ? 'thân người hơi đứng thẳng, thiếu độ lao lực' : 'nghiêng người hơi nhiều lúc vào cầu';
+    }
+    return dev > 0 ? 'nghiêng thân hơi sâu' : 'thân người hơi thẳng';
+  }
+
+  if (joint === 'left_knee' || joint === 'right_knee') {
+    if (phase === 'before_hit' || phase === 'hit') {
+      return dev < 0 ? 'chùng gối hơi sâu, dễ chậm nhịp bật/bước' : 'chùng gối còn hơi nông, thiếu lực chân';
+    }
+    return dev < 0 ? 'hạ gối sau đánh hơi thấp' : 'chân sau đánh hơi thẳng';
+  }
+
+  if (joint === 'left_hip' || joint === 'right_hip') {
+    return dev < 0 ? 'xoay hông còn hơi khép' : 'hông xoay hơi quá trớn';
+  }
+
+  return null;
+}
+
+function buildRealFeedback(lastHit, stroke) {
+  const scoreObj = lastHit.score || {};
+  const overall = scoreObj.overall_score ?? lastHit.overall_score;
+  const joints = Array.isArray(scoreObj.joint_details) ? scoreObj.joint_details : [];
+
+  if (overall != null) {
+    const numScore = Number(overall);
+    const badJoints = [...joints]
+      .filter(j => j.score != null && Math.abs(Number(j.deviation_deg || 0)) >= 5)
+      .sort((a, b) => a.score - b.score);
+
+    const remarks = [];
+    for (const j of badJoints) {
+      const msg = evaluateJointTechnique(j.joint, j.deviation_deg, j.phase);
+      if (msg && !remarks.includes(msg)) {
+        remarks.push(msg);
+      }
+      if (remarks.length >= 2) break;
+    }
+
+    if (stroke === 'smash') {
+      if (remarks.length > 0) return `Đập cầu chưa chuẩn: ${remarks.join(', ')}.`;
+      return numScore >= 80 ? 'Đập cầu đúng kỹ thuật, vào lực tốt.' : 'Đập cầu tạm ổn, cần giữ lực đều tay.';
+    }
+    if (stroke === 'lift') {
+      if (remarks.length > 0) return `Phông cầu chưa tối ưu: ${remarks.join(', ')}.`;
+      return numScore >= 80 ? 'Phông cầu đúng đà, độ sâu ổn định.' : 'Phông cầu tạm ổn, chú ý nhịp đẩy lực.';
+    }
+    if (stroke === 'drive') {
+      if (remarks.length > 0) return `Tạt cầu chưa gọn: ${remarks.join(', ')}.`;
+      return numScore >= 80 ? 'Tạt cầu nhanh và đúng tư thế.' : 'Tạt cầu tạm ổn, giữ mặt vợt ổn định hơn.';
+    }
+    if (stroke === 'net_shot') {
+      if (remarks.length > 0) return `Bỏ nhỏ chưa mượt: ${remarks.join(', ')}.`;
+      return numScore >= 80 ? 'Bỏ nhỏ khéo, kiểm soát cầu tốt.' : 'Bỏ nhỏ tạm ổn, điều chỉnh độ mềm cổ tay.';
+    }
+    if (stroke === 'block') {
+      if (remarks.length > 0) return `Chặn cầu chưa chắc: ${remarks.join(', ')}.`;
+      return numScore >= 80 ? 'Chặn cầu chắc chắn, giữ cầu gọn.' : 'Chặn cầu tạm ổn, giữ cổ tay vững hơn.';
+    }
+
+    return remarks.length > 0 ? remarks.join(', ') + '.' : 'Tư thế đánh khá chuẩn.';
+  }
+
+  const conf = Number(
+    lastHit.confidence ||
+    lastHit.prob ||
+    lastHit.predictions?.[0]?.confidence ||
+    0
+  );
+  const confPct = Math.round((conf > 1 ? conf / 100 : conf) * 100);
+  const weak = confPct < 60;
+
+  if (stroke === 'smash') {
+    return weak
+      ? 'Đập cầu chưa rõ nét, có thể còn thiếu lực hoặc chưa bắt cầu đúng điểm.'
+      : 'Đập cầu khá rõ lực, tư thế tương đối đúng.';
+  }
+  if (stroke === 'lift') {
+    return weak
+      ? 'Phông cầu còn hơi thiếu lực hoặc nhịp vung tay chưa thoát cầu.'
+      : 'Phông cầu tương đối ổn, quỹ đạo rõ.';
+  }
+  if (stroke === 'drive') {
+    return weak
+      ? 'Tạt cầu hơi vội hoặc thiếu lực đẩy ngang.'
+      : 'Tạt cầu khá gọn, nhịp tay tương đối ổn.';
+  }
+  if (stroke === 'net_shot') {
+    return weak
+      ? 'Bỏ nhỏ chưa thật sự mượt, cần kiểm soát lực nhẹ hơn.'
+      : 'Bỏ nhỏ khá gọn, cảm giác cầu ổn.';
+  }
+  if (stroke === 'block') {
+    return weak
+      ? 'Chặn cầu còn hơi lỏng tay hoặc chưa giữ vững mặt vợt.'
+      : 'Chặn cầu tương đối chắc, giữ nhịp ổn.';
+  }
+
+  return weak ? 'Động tác đánh chưa rõ nét, cần căn chỉnh thêm.' : 'Động tác đánh tương đối chuẩn.';
+}
+
 function recordDetectedHitToUser(status) {
   if (!status.last_hit || !getCurrentUser()) return;
   const key = JSON.stringify(status.last_hit) + '|' + (status.video_name || '');
   if (key === lastSavedHitKey) return;
   lastSavedHitKey = key;
 
-  const rawStroke = (status.last_hit.stroke || status.last_hit.label || status.last_hit.class_name || 'smash').toLowerCase();
+  const rawStroke = (
+    status.last_hit.stroke ||
+    status.last_hit.label ||
+    status.last_hit.class_name ||
+    status.last_hit.predictions?.[0]?.class ||
+    'smash'
+  ).toLowerCase();
   const stroke = STROKE_LABELS[rawStroke] ? rawStroke : 'smash';
-  const conf = Number(status.last_hit.confidence || status.last_hit.prob || 0.85);
+  const conf = Number(
+    status.last_hit.confidence ||
+    status.last_hit.prob ||
+    status.last_hit.predictions?.[0]?.confidence ||
+    0.85
+  );
+  const overallScore = status.last_hit.score?.overall_score ?? status.last_hit.overall_score ?? null;
 
   updateCurrentUser(user => {
     user.hits = user.hits || [];
@@ -332,9 +502,12 @@ function recordDetectedHitToUser(status) {
       id: 'h_' + Date.now(),
       time: new Date().toLocaleString('vi-VN'),
       video: status.video_name || 'live_session.mp4',
+      frame: status.last_hit.frame ?? null,
+      timestamp_seconds: status.last_hit.timestamp_seconds ?? null,
       stroke,
       confidence: conf > 1 ? conf / 100 : conf,
-      feedback: STROKE_LABELS[stroke].tip
+      overall_score: overallScore,
+      feedback: buildRealFeedback(status.last_hit, stroke)
     });
   });
 }
@@ -402,7 +575,14 @@ async function refreshDashboard() {
     const recording = ['recording_starting', 'recording'].includes(p);
     document.getElementById('startBtn').disabled = !['idle', 'completed', 'error'].includes(p);
     document.getElementById('stopBtn').disabled = !recording;
-    document.getElementById('skipBtn').classList.toggle('hidden', p !== 'waiting_selection' || (latest.detections || []).length > 0);
+
+    const skipControls = document.getElementById('skipControls');
+    if (skipControls) {
+      skipControls.classList.toggle('hidden', p !== 'waiting_selection');
+    } else {
+      const legacySkipBtn = document.getElementById('skipBtn');
+      if (legacySkipBtn) legacySkipBtn.classList.toggle('hidden', p !== 'waiting_selection');
+    }
 
     const progressWrap = document.getElementById('progressWrap');
     progressWrap.classList.toggle('hidden', !['processing', 'waiting_selection', 'completed'].includes(p));
@@ -413,34 +593,42 @@ async function refreshDashboard() {
     const img = document.getElementById('selectionImage');
     if (p === 'waiting_selection') {
       document.getElementById('screenTitle').textContent = 'Select target player';
-      document.getElementById('screenHint').textContent = 'Video is PAUSED at this frame. Click a visible bounding box to select the player. The server will then continue processing.';
+      document.getElementById('screenHint').textContent = 'Nhấn vào khung người chơi cần phân tích. Nếu người chơi bị khuất sau người khác, hãy nhấn nút BỎ QUA ngay bên trên.';
       document.getElementById('processing').style.display = 'none';
       img.style.display = 'block';
-      img.src = '/api/selection-frame.jpg?t=' + Date.now();
       document.getElementById('idleText').style.display = 'none';
-    } else if (p === 'recording_starting' || p === 'recording') {
-      document.getElementById('screenTitle').textContent = 'Recording on Raspberry Pi';
-      document.getElementById('screenHint').textContent = 'The Pi is recording locally. No video is being streamed to the Windows AI server.';
-      showProcessing('RECORDING', 'Raspberry Pi is saving the full video locally. Press STOP & UPLOAD when the rally/session is finished.', true);
-    } else if (p === 'waiting_upload' || p === 'uploading') {
-      document.getElementById('screenTitle').textContent = 'Uploading video';
-      document.getElementById('screenHint').textContent = 'The complete MP4 is being transferred from Raspberry Pi to Windows.';
-      showProcessing(p === 'uploading' ? 'UPLOADING VIDEO' : 'WAITING FOR RASPBERRY PI', 'Please wait while the complete video is transferred to the server.', true);
-    } else if (p === 'processing') {
-      document.getElementById('screenTitle').textContent = 'AI video processing';
-      document.getElementById('screenHint').textContent = 'The server is reading the video frame by frame. The preview is hidden except when target selection is required.';
-      showProcessing('AI IS PROCESSING THE VIDEO', latest.event || 'YOLOv8 Pose, ByteTrack, Hit Detector and BiGRU are running on the Windows server.', true);
-    } else if (p === 'completed') {
-      document.getElementById('screenTitle').textContent = 'Analysis completed';
-      document.getElementById('screenHint').textContent = 'The full video has been processed.';
-      showProcessing('PROCESSING COMPLETED', 'The server reached the end of the video.', false);
-    } else if (p === 'error') {
-      document.getElementById('screenTitle').textContent = 'Processing error';
-      showProcessing('ERROR', latest.error || latest.event || 'Unknown error', false);
+
+      const selKey = `${latest.session_id || ''}_${latest.processed_frames || 0}`;
+      if (selKey !== lastSelectionKey) {
+        lastSelectionKey = selKey;
+        img.src = '/api/selection-frame.jpg?t=' + Date.now();
+      }
     } else {
-      document.getElementById('screenTitle').textContent = 'Session monitor';
-      showIdle('Press START RECORDING to begin.');
-      document.getElementById('screenHint').textContent = 'Pi records locally. The full video is uploaded only after STOP.';
+      lastSelectionKey = '';
+      if (p === 'recording_starting' || p === 'recording') {
+        document.getElementById('screenTitle').textContent = 'Recording on Raspberry Pi';
+        document.getElementById('screenHint').textContent = 'The Pi is recording locally. No video is being streamed to the Windows AI server.';
+        showProcessing('RECORDING', 'Raspberry Pi is saving the full video locally. Press STOP & UPLOAD when the rally/session is finished.', true);
+      } else if (p === 'waiting_upload' || p === 'uploading') {
+        document.getElementById('screenTitle').textContent = 'Uploading video';
+        document.getElementById('screenHint').textContent = 'The complete MP4 is being transferred from Raspberry Pi to Windows.';
+        showProcessing(p === 'uploading' ? 'UPLOADING VIDEO' : 'WAITING FOR RASPBERRY PI', 'Please wait while the complete video is transferred to the server.', true);
+      } else if (p === 'processing') {
+        document.getElementById('screenTitle').textContent = 'AI video processing';
+        document.getElementById('screenHint').textContent = 'The server is reading the video frame by frame. Frames without players are skipped automatically.';
+        showProcessing('AI IS PROCESSING THE VIDEO', latest.event || 'YOLOv8 Pose, ByteTrack, Hit Detector and BiGRU are running on the Windows server.', true);
+      } else if (p === 'completed') {
+        document.getElementById('screenTitle').textContent = 'Analysis completed';
+        document.getElementById('screenHint').textContent = 'The full video has been processed.';
+        showProcessing('PROCESSING COMPLETED', 'The server reached the end of the video.', false);
+      } else if (p === 'error') {
+        document.getElementById('screenTitle').textContent = 'Processing error';
+        showProcessing('ERROR', latest.error || latest.event || 'Unknown error', false);
+      } else {
+        document.getElementById('screenTitle').textContent = 'Session monitor';
+        showIdle('Press START RECORDING to begin.');
+        document.getElementById('screenHint').textContent = 'Pi records locally. The full video is uploaded only after STOP.';
+      }
     }
   } catch (e) {
     document.getElementById('event').textContent = 'Cannot read server status: ' + e.message;
@@ -484,30 +672,58 @@ function renderProfile() {
 
   const counts = { smash: 0, drive: 0, net_shot: 0, lift: 0, block: 0 };
   let confSum = 0;
+  let scoreSum = 0;
+  let scoreCount = 0;
   for (const h of hits) {
     if (counts[h.stroke] !== undefined) counts[h.stroke] += 1;
     confSum += Number(h.confidence || 0.85);
+    if (h.overall_score != null) {
+      scoreSum += Number(h.overall_score);
+      scoreCount += 1;
+    }
   }
   const topStrokeKey = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
   document.getElementById('statTopStroke').textContent =
     hits.length > 0 ? `Chủ đạo: ${STROKE_LABELS[topStrokeKey].name}` : 'Chưa có dữ liệu';
 
   const avgConfPct = hits.length > 0 ? Math.min(99, Math.round((confSum / hits.length) * 100)) : 0;
-  document.getElementById('statPoseScore').textContent = hits.length > 0 ? `${avgConfPct} / 100` : '—';
+  const poseScoreLabel = scoreCount > 0
+    ? `${(scoreSum / scoreCount).toFixed(1)} / 100`
+    : hits.length > 0
+      ? `${avgConfPct} / 100`
+      : '—';
+  document.getElementById('statPoseScore').textContent = poseScoreLabel;
 
-  renderStrokeBreakdown(counts, hits.length);
-  renderPoseAnalysis(user, counts, avgConfPct, topStrokeKey);
+  renderStrokeBreakdown(counts, hits.length, hits);
+  renderPoseAnalysis(user, counts, avgConfPct, topStrokeKey, hits);
   renderHitHistory();
   renderVideos();
 }
 
-function renderStrokeBreakdown(counts, total) {
+function renderStrokeBreakdown(counts, total, hits = []) {
   const container = document.getElementById('strokeBreakdown');
   if (!container) return;
   container.innerHTML = Object.entries(STROKE_LABELS)
     .map(([key, meta]) => {
       const c = counts[key] || 0;
       const pct = total > 0 ? Math.round((c / total) * 100) : 0;
+      const strokeHits = hits.filter(h => h.stroke === key);
+      let note = 'Chưa có cú đánh nào được ghi nhận.';
+      if (strokeHits.length > 0) {
+        const avgConf = Math.round(
+          (strokeHits.reduce((s, h) => s + Number(h.confidence || 0), 0) / strokeHits.length) * 100
+        );
+        const scored = strokeHits.filter(h => h.overall_score != null);
+        if (scored.length > 0) {
+          const avgScore = (
+            scored.reduce((s, h) => s + Number(h.overall_score), 0) / scored.length
+          ).toFixed(1);
+          const label = Number(avgScore) >= 85 ? 'Rất tốt' : Number(avgScore) >= 70 ? 'Khá ổn' : 'Cần cải thiện';
+          note = `Điểm góc vàng TB: ${avgScore}/100 (${label}) · Độ tin cậy AI: ${avgConf}%`;
+        } else {
+          note = `Độ tin cậy nhận diện TB: ${avgConf}%`;
+        }
+      }
       return `
         <div class="stroke-row">
           <div class="stroke-meta">
@@ -517,14 +733,14 @@ function renderStrokeBreakdown(counts, total) {
           <div class="progress">
             <div class="bar" style="width: ${pct}%; background: ${meta.color};"></div>
           </div>
-          <div class="metric-note" style="margin-top: 4px;">${meta.tip}</div>
+          <div class="metric-note" style="margin-top: 4px;">${note}</div>
         </div>
       `;
     })
     .join('');
 }
 
-function renderPoseAnalysis(user, counts, avgConfPct, topStrokeKey) {
+function renderPoseAnalysis(user, counts, avgConfPct, topStrokeKey, hits = []) {
   const container = document.getElementById('poseAnalysisList');
   if (!container) return;
   const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
@@ -534,6 +750,13 @@ function renderPoseAnalysis(user, counts, avgConfPct, topStrokeKey) {
   }
 
   const topMeta = STROKE_LABELS[topStrokeKey] || STROKE_LABELS.smash;
+  const topHits = hits.filter(h => h.stroke === topStrokeKey);
+  const topPct = Math.round((topHits.length / total) * 100);
+  const topScored = topHits.filter(h => h.overall_score != null);
+  const topDesc = topScored.length > 0
+    ? `Chiếm ${topHits.length}/${total} cú (${topPct}%), điểm góc vàng trung bình ${(topScored.reduce((s, h) => s + Number(h.overall_score), 0) / topScored.length).toFixed(1)}/100.`
+    : `Chiếm ${topHits.length}/${total} cú đánh (${topPct}%) trong các video đã phân tích.`;
+
   const items = [
     {
       title: 'Độ rõ nét khung xương AI',
@@ -545,7 +768,7 @@ function renderPoseAnalysis(user, counts, avgConfPct, topStrokeKey) {
       title: 'Đường cầu nổi bật nhất',
       score: topMeta.name,
       cls: 'badge',
-      desc: topMeta.tip
+      desc: topDesc
     },
     {
       title: 'Tầm tiếp xúc cầu ước tính',
@@ -586,17 +809,72 @@ function renderHitHistory() {
     .map(h => {
       const meta = STROKE_LABELS[h.stroke] || { name: h.stroke, color: '#38bdf8' };
       const confPct = Math.round((Number(h.confidence) || 0) * 100);
+      let displayFeedback = h.feedback || '';
+      if (
+        !displayFeedback ||
+        OLD_STATIC_TIPS.has(displayFeedback) ||
+        displayFeedback.startsWith('Nhận diện ') ||
+        displayFeedback.startsWith('Điểm góc vàng') ||
+        displayFeedback.startsWith('Điểm dáng:')
+      ) {
+        displayFeedback = buildRealFeedback(
+          {
+            stroke: h.stroke,
+            confidence: h.confidence,
+            overall_score: h.overall_score,
+            frame: h.frame,
+            timestamp_seconds: h.timestamp_seconds,
+            score: h.overall_score != null ? { overall_score: h.overall_score, joint_details: [] } : null
+          },
+          h.stroke
+        );
+      }
       return `
         <tr>
           <td>${escapeHtml(h.time)}</td>
           <td><code>${escapeHtml(h.video)}</code></td>
           <td><span class="badge" style="color:${meta.color}; border-color:${meta.color}55;">${escapeHtml(meta.name)}</span></td>
           <td><strong>${confPct}%</strong></td>
-          <td class="muted">${escapeHtml(h.feedback || '')}</td>
+          <td class="muted">${escapeHtml(displayFeedback)}</td>
         </tr>
       `;
     })
     .join('');
+}
+
+function isHitOfVideo(hit, filename, title) {
+  const hv = String(hit.video || '').trim().toLowerCase();
+  const fn = String(filename || '').trim().toLowerCase();
+  const tt = String(title || '').trim().toLowerCase();
+  if (!hv) return false;
+  if (fn && (hv === fn || fn.endsWith('_' + hv) || hv.endsWith('_' + fn))) return true;
+  if (tt && (hv === tt || hv === tt + '.mp4' || hv.startsWith(tt + '_'))) return true;
+  return false;
+}
+
+function pruneOrphanHits() {
+  if (!getCurrentUser()) return;
+  const validFiles = new Set(serverVideosCache.map(v => String(v.filename || '').toLowerCase()));
+  const user = getCurrentUser();
+  for (const v of user.videos || []) {
+    if (v.filename) validFiles.add(String(v.filename).toLowerCase());
+  }
+  let removed = 0;
+  updateCurrentUser(u => {
+    const before = (u.hits || []).length;
+    u.hits = (u.hits || []).filter(h => {
+      const hv = String(h.video || '').toLowerCase();
+      if (!hv) return false;
+      for (const vf of validFiles) {
+        if (hv === vf || vf.endsWith('_' + hv) || hv.endsWith('_' + vf)) return true;
+      }
+      return false;
+    });
+    removed = before - u.hits.length;
+  });
+  if (removed > 0) {
+    renderProfile();
+  }
 }
 
 async function syncServerVideos() {
@@ -608,17 +886,33 @@ async function syncServerVideos() {
         title: v.filename.replace(/\.mp4$/i, ''),
         filename: v.filename,
         date: v.modified || 'Từ Server',
-        mainStroke: 'smash',
+        mainStroke: 'none',
         hitCount: v.size_mb ? `${v.size_mb} MB` : 'MP4',
-        note: 'Video ghi hình từ Raspberry Pi lưu tại thư mục uploaded_videos trên Windows.',
+        note: 'Video lưu tại thư mục uploaded_videos trên Windows.',
         url: v.url || ('/uploaded_videos/' + encodeURIComponent(v.filename)),
         source: 'server'
       }));
+      pruneOrphanHits();
     }
   } catch {
     serverVideosCache = [];
   }
   renderVideos();
+}
+
+function closeAllVideoMenus() {
+  document.querySelectorAll('.card-dropdown').forEach(el => el.classList.add('hidden'));
+}
+
+function toggleVideoMenu(event, menuId) {
+  event.stopPropagation();
+  const target = document.getElementById(menuId);
+  if (!target) return;
+  const isHidden = target.classList.contains('hidden');
+  closeAllVideoMenus();
+  if (isHidden) {
+    target.classList.remove('hidden');
+  }
 }
 
 function renderVideos() {
@@ -647,7 +941,7 @@ function renderVideos() {
   }
 
   grid.innerHTML = filtered
-    .map(v => {
+    .map((v, idx) => {
       let meta = STROKE_LABELS[v.mainStroke];
       if (!meta) {
         meta = v.mainStroke === 'pending'
@@ -658,12 +952,36 @@ function renderVideos() {
       const thumbHtml = playUrl
         ? `<video src="${escapeHtml(playUrl)}" muted preload="metadata"></video>`
         : `<div class="video-placeholder">MP4 · ${escapeHtml(v.filename || 'Video luyện tập')}</div>`;
+      const menuId = `video_menu_${idx}`;
 
       return `
         <article class="video-card">
           <div class="video-thumb">${thumbHtml}</div>
           <div class="video-body">
-            <div class="video-title">${escapeHtml(v.title)}</div>
+            <div class="video-title-row">
+              <div class="video-title">${escapeHtml(v.title)}</div>
+              <div class="card-menu-wrap">
+                <button
+                  type="button"
+                  class="menu-trigger"
+                  title="Tùy chọn video"
+                  aria-label="Tùy chọn video"
+                  onclick="toggleVideoMenu(event, '${menuId}')"
+                >&#9776;</button>
+                <div class="card-dropdown hidden" id="${menuId}" onclick="event.stopPropagation()">
+                  <button
+                    type="button"
+                    class="dropdown-item"
+                    onclick="openVideoDetails('${escapeHtml(v.id)}', '${escapeHtml(v.filename || '')}', '${escapeHtml(v.title)}', '${escapeHtml(playUrl)}', '${escapeHtml(v.note || '')}')"
+                  >Xem chi tiết phân tích</button>
+                  <button
+                    type="button"
+                    class="dropdown-item danger"
+                    onclick="deleteVideoAndData('${escapeHtml(v.id)}', '${escapeHtml(v.filename || '')}', '${escapeHtml(v.title)}')"
+                  >Gỡ video &amp; dữ liệu</button>
+                </div>
+              </div>
+            </div>
             <div class="video-meta">
               <span>${escapeHtml(v.date || '—')}</span>
               <span class="badge" style="color:${meta.color}; border-color:${meta.color}55;">${escapeHtml(meta.name)}</span>
@@ -671,13 +989,237 @@ function renderVideos() {
             <div class="muted" style="font-size:13px;">${escapeHtml(v.note || '')}</div>
             <div class="video-actions">
               <button class="btn-accent btn-sm" style="flex:1;" onclick="openVideoPlayer('${escapeHtml(v.id)}', '${escapeHtml(v.title)}', '${escapeHtml(playUrl)}', '${escapeHtml(v.note || '')}')">Xem video</button>
-              ${v.source !== 'server' ? `<button class="btn-secondary btn-sm" onclick="deleteLocalVideo('${escapeHtml(v.id)}')">Xóa</button>` : ''}
             </div>
           </div>
         </article>
       `;
     })
     .join('');
+}
+
+async function openVideoDetails(videoId, filename, title, playUrl, note) {
+  closeAllVideoMenus();
+  const modal = document.getElementById('videoDetailsModal');
+  const titleEl = document.getElementById('detailModalTitle');
+  const subEl = document.getElementById('detailModalSub');
+  const bodyEl = document.getElementById('detailModalBody');
+
+  titleEl.textContent = `Chi tiết phân tích: ${title}`;
+  subEl.textContent = filename || 'Video cục bộ';
+  bodyEl.innerHTML = `<div class="muted" style="padding: 18px 0;">Đang tải dữ liệu phân tích từ máy chủ...</div>`;
+  modal.classList.remove('hidden');
+
+  let serverData = null;
+  if (filename) {
+    try {
+      serverData = await api(`/api/videos/${encodeURIComponent(filename)}/details`);
+    } catch {
+      serverData = null;
+    }
+  }
+
+  const user = ensureGuestFallback();
+  const localHits = (user.hits || []).filter(h => h.video === filename);
+
+  let hitsList = [];
+  let strokeCounts = { smash: 0, drive: 0, net_shot: 0, lift: 0, block: 0 };
+  let avgScore = null;
+  let phaseAverages = { before_hit: null, hit: null, after_hit: null };
+  let sourceLabel = 'Bộ nhớ trình duyệt';
+
+  if (serverData && serverData.found) {
+    hitsList = serverData.hits || [];
+    strokeCounts = { ...strokeCounts, ...(serverData.stroke_counts || {}) };
+    avgScore = serverData.avg_overall_score;
+    phaseAverages = serverData.phase_averages || phaseAverages;
+    sourceLabel = `Thư mục kết quả: ${serverData.result_folder || 'match_results'}`;
+  } else if (localHits.length > 0) {
+    hitsList = localHits.map((h, i) => ({
+      hit_number: localHits.length - i,
+      frame: h.frame,
+      timestamp_seconds: h.timestamp_seconds,
+      stroke: h.stroke,
+      confidence: h.confidence,
+      overall_score: h.overall_score ?? null,
+      worst_joints: [],
+      feedback: h.feedback
+    }));
+    const scored = [];
+    for (const h of hitsList) {
+      if (strokeCounts[h.stroke] !== undefined) strokeCounts[h.stroke] += 1;
+      if (h.overall_score != null) scored.push(Number(h.overall_score));
+    }
+    if (scored.length > 0) {
+      avgScore = Number((scored.reduce((a, b) => a + b, 0) / scored.length).toFixed(2));
+    }
+  }
+
+  subEl.textContent = `${filename || '—'} · ${sourceLabel}`;
+
+  const totalHits = hitsList.length;
+  const topStrokeKey = Object.keys(strokeCounts).sort((a, b) => strokeCounts[b] - strokeCounts[a])[0];
+  const topStrokeText = totalHits > 0 ? (STROKE_LABELS[topStrokeKey]?.name || topStrokeKey) : 'Chưa có';
+
+  const breakdownHtml = Object.entries(STROKE_LABELS)
+    .map(([key, meta]) => {
+      const c = strokeCounts[key] || 0;
+      const pct = totalHits > 0 ? Math.round((c / totalHits) * 100) : 0;
+      return `
+        <div class="stroke-row">
+          <div class="stroke-meta">
+            <span><strong>${meta.name}</strong></span>
+            <span>${c} cú (${pct}%)</span>
+          </div>
+          <div class="progress">
+            <div class="bar" style="width: ${pct}%; background: ${meta.color};"></div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const phaseHtml = (phaseAverages.before_hit != null || phaseAverages.hit != null || phaseAverages.after_hit != null)
+    ? `
+      <div class="detail-section">
+        <h4>Điểm trung bình theo giai đoạn vung vợt</h4>
+        <div class="grid-3">
+          <div class="metric-card">
+            <div class="metric-label">Trước khi đánh</div>
+            <div class="metric-value">${phaseAverages.before_hit != null ? phaseAverages.before_hit : '—'}</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">Thời điểm chạm cầu</div>
+            <div class="metric-value">${phaseAverages.hit != null ? phaseAverages.hit : '—'}</div>
+          </div>
+          <div class="metric-card">
+            <div class="metric-label">Sau khi đánh</div>
+            <div class="metric-value">${phaseAverages.after_hit != null ? phaseAverages.after_hit : '—'}</div>
+          </div>
+        </div>
+      </div>
+    `
+    : '';
+
+  const hitRowsHtml = totalHits === 0
+    ? `<tr><td colspan="5" class="muted" style="text-align:center; padding:16px;">Video này chưa có dữ liệu cú đánh nào được AI ghi nhận.</td></tr>`
+    : hitsList
+        .map(h => {
+          const meta = STROKE_LABELS[h.stroke] || { name: h.stroke || '—', color: '#38bdf8' };
+          const confPct = Math.round((Number(h.confidence) || 0) * 100);
+          const timeText = h.timestamp_seconds != null
+            ? `${Number(h.timestamp_seconds).toFixed(2)}s (F${h.frame ?? '?'})`
+            : h.frame != null
+              ? `Frame ${h.frame}`
+              : '—';
+          const scoreText = h.overall_score != null ? `${h.overall_score} / 100` : '—';
+
+          let detailCell = '';
+          if (Array.isArray(h.worst_joints) && h.worst_joints.length > 0) {
+            detailCell = h.worst_joints
+              .map(j => {
+                const jName = JOINT_LABELS[j.joint] || j.joint;
+                const pName = PHASE_LABELS[j.phase] || j.phase;
+                const sign = j.deviation_deg >= 0 ? '+' : '';
+                return `<span class="joint-tag">${escapeHtml(jName)} (${escapeHtml(pName)}): ${j.actual_angle_deg}° (lệch ${sign}${j.deviation_deg}°)</span>`;
+              })
+              .join('');
+          } else {
+            detailCell = `<span class="muted">${escapeHtml(h.feedback || 'Không có dữ liệu góc khớp')}</span>`;
+          }
+
+          return `
+            <tr>
+              <td>#${escapeHtml(h.hit_number ?? '—')}</td>
+              <td>${escapeHtml(timeText)}</td>
+              <td><span class="badge" style="color:${meta.color}; border-color:${meta.color}55;">${escapeHtml(meta.name)}</span></td>
+              <td><strong>${confPct}%</strong> · ${escapeHtml(scoreText)}</td>
+              <td>${detailCell}</td>
+            </tr>
+          `;
+        })
+        .join('');
+
+  bodyEl.innerHTML = `
+    <div class="grid-3">
+      <div class="metric-card">
+        <div class="metric-label">Tổng cú đánh</div>
+        <div class="metric-value">${totalHits}</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Đường cầu chủ đạo</div>
+        <div class="metric-value" style="font-size: 18px;">${escapeHtml(topStrokeText)}</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Điểm góc vàng TB</div>
+        <div class="metric-value">${avgScore != null ? `${avgScore} / 100` : '—'}</div>
+      </div>
+    </div>
+
+    ${phaseHtml}
+
+    <div class="detail-section">
+      <h4>Phân bổ đường cầu trong video</h4>
+      ${breakdownHtml}
+    </div>
+
+    <div class="detail-section">
+      <h4>Danh sách từng cú đánh đã phân tích (${totalHits})</h4>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Cú</th>
+              <th>Thời điểm</th>
+              <th>Đường cầu</th>
+              <th>Tin cậy · Điểm</th>
+              <th>Chi tiết góc khớp lệch nhiều nhất</th>
+            </tr>
+          </thead>
+          <tbody>${hitRowsHtml}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div style="display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; flex-wrap: wrap;">
+      <button type="button" class="btn-danger btn-sm" onclick="closeModal('videoDetailsModal'); deleteVideoAndData('${escapeHtml(videoId)}', '${escapeHtml(filename)}', '${escapeHtml(title)}')">Gỡ video &amp; dữ liệu</button>
+      <button type="button" class="btn-accent btn-sm" onclick="closeModal('videoDetailsModal'); openVideoPlayer('${escapeHtml(videoId)}', '${escapeHtml(title)}', '${escapeHtml(playUrl)}', '${escapeHtml(note)}')">Xem video</button>
+      <button type="button" class="btn-secondary btn-sm" onclick="closeModal('videoDetailsModal')">Đóng</button>
+    </div>
+  `;
+}
+
+async function deleteVideoAndData(videoId, filename, title) {
+  closeAllVideoMenus();
+  const displayName = title || filename || 'video này';
+  const confirmed = window.confirm(
+    `Bạn có chắc muốn gỡ "${displayName}" cùng toàn bộ dữ liệu phân tích (tệp MP4 trên máy chủ, thư mục kết quả và lịch sử cú đánh) không?`
+  );
+  if (!confirmed) return;
+
+  if (filename) {
+    try {
+      await api(`/api/videos/${encodeURIComponent(filename)}`, 'DELETE');
+    } catch (err) {
+      alert('Không thể xóa trên máy chủ: ' + err.message);
+      return;
+    }
+  }
+
+  if (getCurrentUser()) {
+    updateCurrentUser(user => {
+      user.videos = (user.videos || []).filter(
+        v => v.id !== videoId && (!filename || v.filename !== filename)
+      );
+      user.hits = (user.hits || []).filter(h => !isHitOfVideo(h, filename, title));
+    });
+  }
+
+  serverVideosCache = serverVideosCache.filter(
+    v => v.id !== videoId && (!filename || v.filename !== filename)
+  );
+  delete sessionBlobUrls[videoId];
+
+  renderProfile();
 }
 
 function openEditProfileModal() {
@@ -731,10 +1273,14 @@ async function handleAddVideo(e) {
 
   if (!file) return;
 
-  submitBtn.disabled = true;
-  submitBtn.textContent = 'Đang tải lên...';
-  statusEl.className = 'alert alert-success';
-  statusEl.textContent = 'Đang gửi video lên máy chủ AI...';
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Đang tải lên...';
+  }
+  if (statusEl) {
+    statusEl.className = 'alert alert-success';
+    statusEl.textContent = 'Đang gửi video lên máy chủ AI...';
+  }
 
   try {
     const formData = new FormData();
@@ -768,19 +1314,17 @@ async function handleAddVideo(e) {
 
     window.location.href = 'index.html';
   } catch (err) {
-    statusEl.className = 'alert alert-error';
-    statusEl.textContent = 'Lỗi tải video: ' + err.message;
-    submitBtn.disabled = false;
-    submitBtn.textContent = 'Tải lên & Phân tích AI';
+    if (statusEl) {
+      statusEl.className = 'alert alert-error';
+      statusEl.textContent = 'Lỗi tải video: ' + err.message;
+    } else {
+      alert('Lỗi tải video: ' + err.message);
+    }
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Tải lên & Phân tích AI';
+    }
   }
-}
-
-function deleteLocalVideo(vidId) {
-  if (!getCurrentUser()) return;
-  updateCurrentUser(user => {
-    user.videos = (user.videos || []).filter(v => v.id !== vidId);
-  });
-  renderVideos();
 }
 
 function openVideoPlayer(id, title, url, note) {
@@ -816,6 +1360,10 @@ function closeModalOnBackdrop(e, id) {
     else closeModal(id);
   }
 }
+
+document.addEventListener('click', () => {
+  closeAllVideoMenus();
+});
 
 document.addEventListener('DOMContentLoaded', () => {
   purgeMockDataFromStorage();
