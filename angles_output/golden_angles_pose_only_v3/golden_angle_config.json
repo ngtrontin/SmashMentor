@@ -1,0 +1,32 @@
+{
+  "dataset": "bfmd_pose_21_5class_no_drop",
+  "split_used": "train_only",
+  "input_file": "train/X_pose.npy",
+  "label_file": "train/y.npy",
+  "pose_frames": 21,
+  "pose_features": 51,
+  "keypoints": 17,
+  "class_names": [
+    "smash",
+    "drive",
+    "net_shot",
+    "lift",
+    "block"
+  ],
+  "hit_frame_index": 10,
+  "phase_definition": {
+    "before_hit": "frame 0-9",
+    "hit": "frame 10",
+    "after_hit": "frame 11-20"
+  },
+  "confidence_threshold": 0.3,
+  "coordinate_scale": {
+    "x": 1.0,
+    "y": 1.0
+  },
+  "angle_unit": "degree",
+  "angle_method": "2D geometric joint angles",
+  "reference_statistic": "sample median, followed by class-level statistics",
+  "normalization_used": false,
+  "note": "These are empirical BFMD 2D reference distributions, not clinically or expert-validated optimal angles."
+}
