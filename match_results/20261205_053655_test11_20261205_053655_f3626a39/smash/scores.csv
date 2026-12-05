@@ -1,0 +1,3 @@
+﻿hit_number,frame,timestamp_seconds,target_id,predicted_class,prediction_confidence,overall_score,before_hit_score,hit_score,after_hit_score,json_file
+1,96,3.2,1,smash,0.5150249600410461,57.76,66.91,,48.61,hit_001_frame_000096.json
+3,273,9.1,1,smash,0.5044013857841492,65.96,65.4,,66.52,hit_003_frame_000273.json

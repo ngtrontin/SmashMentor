@@ -1,0 +1,2 @@
+﻿hit_number,frame,timestamp_seconds,target_id,predicted_class,prediction_confidence,overall_score,before_hit_score,hit_score,after_hit_score,json_file
+2,234,7.8,1,block,0.46349015831947327,79.15,85.43,,72.87,hit_002_frame_000234.json

@@ -1,0 +1,14 @@
+{
+  "session_id": "504e6aef8e2e46cba265591b86ad830c",
+  "video_name": "test15_20261205_084518.mp4",
+  "total_detected_hits": 3,
+  "result_folder": "C:\\Users\\ASUS\\Documents\\CODE\\badmintonlab\\SmashMentor\\match_results\\20261205_084518_test15_20261205_084518_504e6aef",
+  "completed_at": "2026-12-05T08:45:37",
+  "class_folders": [
+    "smash",
+    "drive",
+    "net_shot",
+    "lift",
+    "block"
+  ]
+}

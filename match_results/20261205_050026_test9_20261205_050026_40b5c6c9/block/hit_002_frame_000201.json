@@ -1,0 +1,274 @@
+{
+  "hit_number": 2,
+  "frame": 201,
+  "timestamp_seconds": 6.7,
+  "target_id": 1,
+  "hit_probability": 0.6408465504646301,
+  "stroke": "block",
+  "confidence": 0.7375161647796631,
+  "overall_score": 69.82,
+  "predictions": [
+    {
+      "class": "block",
+      "confidence": 0.7375161647796631
+    },
+    {
+      "class": "smash",
+      "confidence": 0.22774609923362732
+    },
+    {
+      "class": "drive",
+      "confidence": 0.017136787995696068
+    }
+  ],
+  "score": {
+    "scoring_method": "BFMD reference similarity; robust z-score with Gaussian score",
+    "predicted_class": "block",
+    "overall_score": 69.82,
+    "phase_scores": {
+      "before_hit": 69.06,
+      "hit": null,
+      "after_hit": 70.59
+    },
+    "joint_details": [
+      {
+        "phase": "before_hit",
+        "joint": "left_elbow",
+        "actual_angle_deg": 174.22,
+        "reference_median_deg": 150.75,
+        "reference_q25_deg": 131.74,
+        "reference_q75_deg": 162.85,
+        "deviation_deg": 23.47,
+        "score": 59.56,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "before_hit",
+        "joint": "right_elbow",
+        "actual_angle_deg": 154.82,
+        "reference_median_deg": 145.28,
+        "reference_q25_deg": 128.38,
+        "reference_q75_deg": 164.01,
+        "deviation_deg": 9.54,
+        "score": 93.69,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "before_hit",
+        "joint": "left_shoulder",
+        "actual_angle_deg": 25.44,
+        "reference_median_deg": 29.7,
+        "reference_q25_deg": 16.39,
+        "reference_q75_deg": 44.01,
+        "deviation_deg": -4.27,
+        "score": 97.85,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "before_hit",
+        "joint": "right_shoulder",
+        "actual_angle_deg": 24.61,
+        "reference_median_deg": 43.68,
+        "reference_q25_deg": 33.49,
+        "reference_q75_deg": 57.05,
+        "deviation_deg": -19.07,
+        "score": 55.1,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "before_hit",
+        "joint": "left_hip",
+        "actual_angle_deg": 144.68,
+        "reference_median_deg": 117.82,
+        "reference_q25_deg": 100.16,
+        "reference_q75_deg": 139.3,
+        "deviation_deg": 26.86,
+        "score": 65.15,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "before_hit",
+        "joint": "right_hip",
+        "actual_angle_deg": 167.11,
+        "reference_median_deg": 135.41,
+        "reference_q25_deg": 116.03,
+        "reference_q75_deg": 152.13,
+        "deviation_deg": 31.69,
+        "score": 49.6,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "before_hit",
+        "joint": "left_knee",
+        "actual_angle_deg": 161.64,
+        "reference_median_deg": 151.57,
+        "reference_q25_deg": 129.12,
+        "reference_q75_deg": 168.55,
+        "deviation_deg": 10.06,
+        "score": 94.25,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "before_hit",
+        "joint": "right_knee",
+        "actual_angle_deg": 174.58,
+        "reference_median_deg": 161.62,
+        "reference_q25_deg": 144.31,
+        "reference_q75_deg": 168.83,
+        "deviation_deg": 12.96,
+        "score": 77.56,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "before_hit",
+        "joint": "trunk_lean",
+        "actual_angle_deg": 2.09,
+        "reference_median_deg": 18.27,
+        "reference_q25_deg": 11.21,
+        "reference_q75_deg": 25.05,
+        "deviation_deg": -16.18,
+        "score": 28.79,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "after_hit",
+        "joint": "left_elbow",
+        "actual_angle_deg": 174.95,
+        "reference_median_deg": 150.71,
+        "reference_q25_deg": 128.53,
+        "reference_q75_deg": 166.17,
+        "deviation_deg": 24.24,
+        "score": 68.56,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "after_hit",
+        "joint": "right_elbow",
+        "actual_angle_deg": 148.46,
+        "reference_median_deg": 158.63,
+        "reference_q25_deg": 134.17,
+        "reference_q75_deg": 169.56,
+        "deviation_deg": -10.18,
+        "score": 92.75,
+        "reference_sample_count": 362
+      },
+      {
+        "phase": "after_hit",
+        "joint": "left_shoulder",
+        "actual_angle_deg": 39.38,
+        "reference_median_deg": 39.48,
+        "reference_q25_deg": 23.16,
+        "reference_q75_deg": 59.4,
+        "deviation_deg": -0.1,
+        "score": 100.0,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "after_hit",
+        "joint": "right_shoulder",
+        "actual_angle_deg": 16.24,
+        "reference_median_deg": 56.82,
+        "reference_q25_deg": 34.03,
+        "reference_q75_deg": 77.58,
+        "deviation_deg": -40.57,
+        "score": 45.4,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "after_hit",
+        "joint": "left_hip",
+        "actual_angle_deg": 141.17,
+        "reference_median_deg": 127.3,
+        "reference_q25_deg": 102.68,
+        "reference_q75_deg": 152.86,
+        "deviation_deg": 13.87,
+        "score": 93.29,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "after_hit",
+        "joint": "right_hip",
+        "actual_angle_deg": 171.1,
+        "reference_median_deg": 119.07,
+        "reference_q25_deg": 96.72,
+        "reference_q75_deg": 147.09,
+        "deviation_deg": 52.03,
+        "score": 37.88,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "after_hit",
+        "joint": "left_knee",
+        "actual_angle_deg": 159.52,
+        "reference_median_deg": 137.94,
+        "reference_q25_deg": 117.97,
+        "reference_q75_deg": 158.97,
+        "deviation_deg": 21.58,
+        "score": 77.72,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "after_hit",
+        "joint": "right_knee",
+        "actual_angle_deg": 164.57,
+        "reference_median_deg": 140.98,
+        "reference_q25_deg": 118.15,
+        "reference_q75_deg": 160.26,
+        "deviation_deg": 23.59,
+        "score": 75.15,
+        "reference_sample_count": 363
+      },
+      {
+        "phase": "after_hit",
+        "joint": "trunk_lean",
+        "actual_angle_deg": 7.58,
+        "reference_median_deg": 31.23,
+        "reference_q25_deg": 18.42,
+        "reference_q75_deg": 43.5,
+        "deviation_deg": -23.65,
+        "score": 44.53,
+        "reference_sample_count": 363
+      }
+    ],
+    "angles_by_phase": {
+      "before_hit": {
+        "left_elbow": 174.22,
+        "right_elbow": 154.82,
+        "left_shoulder": 25.44,
+        "right_shoulder": 24.61,
+        "left_hip": 144.68,
+        "right_hip": 167.11,
+        "left_knee": 161.64,
+        "right_knee": 174.58,
+        "trunk_lean": 2.09
+      },
+      "hit": {
+        "left_elbow": null,
+        "right_elbow": null,
+        "left_shoulder": null,
+        "right_shoulder": null,
+        "left_hip": null,
+        "right_hip": null,
+        "left_knee": null,
+        "right_knee": null,
+        "trunk_lean": null
+      },
+      "after_hit": {
+        "left_elbow": 174.95,
+        "right_elbow": 148.46,
+        "left_shoulder": 39.38,
+        "right_shoulder": 16.24,
+        "left_hip": 141.17,
+        "right_hip": 171.1,
+        "left_knee": 159.52,
+        "right_knee": 164.57,
+        "trunk_lean": 7.58
+      }
+    },
+    "score_interpretation": "Similarity score against BFMD reference-angle distributions; not a universal optimal-technique or injury-risk score."
+  },
+  "pose_window_frames": [
+    191,
+    211
+  ]
+}
