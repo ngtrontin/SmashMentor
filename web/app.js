@@ -35,7 +35,7 @@ const JOINT_LABELS = {
 
 const PHASE_LABELS = {
   before_hit: 'Trước đánh',
-  hit: 'Lúc đánh',
+  hit: 'Lúc chạm cầu (keyframe)',
   after_hit: 'Sau đánh'
 };
 
@@ -162,6 +162,13 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function formatHitScore(scoreVal) {
+  if (scoreVal === null || scoreVal === undefined || scoreVal === '') return '—';
+  const num = Number(scoreVal);
+  if (!Number.isFinite(num)) return '—';
+  return `${num.toFixed(1)} / 100`;
+}
+
 function switchAuthTab(tab) {
   const isLogin = tab === 'login';
   document.getElementById('tabLogin').classList.toggle('active', isLogin);
@@ -271,6 +278,7 @@ let latest = { detections: [] };
 let lastSavedHitKey = '';
 let lastSavedVideoName = '';
 let lastSelectionKey = '';
+let sessionHits = [];
 
 async function api(url, method = 'GET') {
   const r = await fetch(url, { method });
@@ -299,6 +307,8 @@ function showIdle(text) {
 async function startSession() {
   try {
     await api('/api/start', 'POST');
+    sessionHits = [];
+    renderSessionHitsTable();
   } catch (e) {
     alert(e.message);
   }
@@ -347,136 +357,199 @@ async function pickTarget(e) {
   }
 }
 
-function evaluateJointTechnique(joint, deviationDeg, phase) {
-  const dev = Number(deviationDeg);
-  const absDev = Math.abs(dev);
-  if (absDev < 5) return null;
+function describeJointCorrection(joint, deviation) {
+  const side = joint.startsWith('left_') ? 'trái' : joint.startsWith('right_') ? 'phải' : '';
+  const increase = Number(deviation) < 0;
+  const sideText = side ? ` bên ${side}` : '';
 
-  if (joint === 'left_elbow' || joint === 'right_elbow') {
-    if (phase === 'hit') {
-      return dev < 0
-        ? 'tay gập hơi sớm, còn thiếu lực duỗi'
-        : 'tay duỗi hơi quá thẳng lúc chạm cầu';
-    }
-    if (phase === 'before_hit') {
-      return dev < 0 ? 'vung vợt hơi khép tay' : 'mở khuỷu tay hơi rộng';
-    }
-    return dev < 0 ? 'thu tay hơi gấp sau cú đánh' : 'duỗi tay theo đà hơi quá mức';
-  }
+  const guidance = {
+    left_elbow: increase
+      ? 'duỗi cánh tay bên trái thoải mái hơn khi vung vợt, tránh co tay quá sớm'
+      : 'co khuỷu tay bên trái tự nhiên hơn, tránh duỗi cứng tay',
+    right_elbow: increase
+      ? 'duỗi cánh tay bên phải thoải mái hơn khi vung vợt, tránh co tay quá sớm'
+      : 'co khuỷu tay bên phải tự nhiên hơn, tránh duỗi cứng tay',
+    left_shoulder: increase
+      ? 'mở vai trái và nâng cánh tay lên cao hơn để tạo biên độ vung vợt tốt'
+      : 'thả lỏng vai trái và thu cánh tay gần thân hơn, tránh gồng vai',
+    right_shoulder: increase
+      ? 'mở vai phải và nâng cánh tay lên cao hơn để tạo biên độ vung vợt tốt'
+      : 'thả lỏng vai phải và thu cánh tay gần thân hơn, tránh gồng vai',
+    left_hip: increase
+      ? 'mở hông trái linh hoạt hơn khi xoay người'
+      : 'giữ hông trái gọn và ổn định hơn khi xoay người',
+    right_hip: increase
+      ? 'mở hông phải linh hoạt hơn khi xoay người'
+      : 'giữ hông phải gọn và ổn định hơn khi xoay người',
+    left_knee: increase
+      ? 'duỗi chân trái chủ động hơn khi đạp chân hoặc tiếp đất'
+      : 'chùng gối trái mềm hơn để giữ thăng bằng và giảm tiếp đất cứng',
+    right_knee: increase
+      ? 'duỗi chân phải chủ động hơn khi đạp chân hoặc tiếp đất'
+      : 'chùng gối phải mềm hơn để giữ thăng bằng và giảm tiếp đất cứng',
+    trunk_lean: increase
+      ? 'đưa thân người nghiêng về trước nhiều hơn một cách có kiểm soát'
+      : 'giữ thân người thẳng và cân bằng hơn, tránh chúi người về trước'
+  };
 
-  if (joint === 'left_shoulder' || joint === 'right_shoulder') {
-    if (phase === 'before_hit') {
-      return dev < 0 ? 'mở vai còn hơi hẹp, thiếu đà' : 'mở vai hơi quá trớn';
-    }
-    return dev < 0 ? 'vai thu hơi sớm, chưa hết lực' : 'vai mở rộng hơi quá đà';
-  }
-
-  if (joint === 'trunk_lean') {
-    if (phase === 'hit') {
-      return dev < 0 ? 'thân người hơi đứng thẳng, thiếu độ lao lực' : 'nghiêng người hơi nhiều lúc vào cầu';
-    }
-    return dev > 0 ? 'nghiêng thân hơi sâu' : 'thân người hơi thẳng';
-  }
-
-  if (joint === 'left_knee' || joint === 'right_knee') {
-    if (phase === 'before_hit' || phase === 'hit') {
-      return dev < 0 ? 'chùng gối hơi sâu, dễ chậm nhịp bật/bước' : 'chùng gối còn hơi nông, thiếu lực chân';
-    }
-    return dev < 0 ? 'hạ gối sau đánh hơi thấp' : 'chân sau đánh hơi thẳng';
-  }
-
-  if (joint === 'left_hip' || joint === 'right_hip') {
-    return dev < 0 ? 'xoay hông còn hơi khép' : 'hông xoay hơi quá trớn';
-  }
-
-  return null;
+  return guidance[joint] || (increase
+    ? `mở rộng chuyển động${sideText} một cách tự nhiên hơn`
+    : `thu gọn chuyển động${sideText} và giữ tư thế ổn định hơn`);
 }
 
-function buildRealFeedback(lastHit, stroke) {
-  const scoreObj = lastHit.score || {};
-  const overall = scoreObj.overall_score ?? lastHit.overall_score;
-  const joints = Array.isArray(scoreObj.joint_details) ? scoreObj.joint_details : [];
+function buildFallbackAngleAdvice(hitLike, stroke) {
+  const strokeName = STROKE_LABELS[stroke]?.name || stroke;
+  const scoreObj = hitLike.score || {};
+  const overall = scoreObj.overall_score ?? hitLike.overall_score;
+  const joints = Array.isArray(scoreObj.joint_details) && scoreObj.joint_details.length
+    ? scoreObj.joint_details
+    : Array.isArray(hitLike.joint_details) ? hitLike.joint_details : [];
 
-  if (overall != null) {
-    const numScore = Number(overall);
-    const badJoints = [...joints]
-      .filter(j => j.score != null && Math.abs(Number(j.deviation_deg || 0)) >= 5)
-      .sort((a, b) => a.score - b.score);
+  if (joints.length > 0) {
+    const ranked = [...joints]
+      .filter(j => j.deviation_deg != null && Math.abs(Number(j.deviation_deg)) >= 5)
+      .sort((a, b) => {
+        const pA = a.phase === 'hit' ? 0 : 1;
+        const pB = b.phase === 'hit' ? 0 : 1;
+        if (pA !== pB) return pA - pB;
+        return Math.abs(Number(b.deviation_deg)) - Math.abs(Number(a.deviation_deg));
+      });
 
-    const remarks = [];
-    for (const j of badJoints) {
-      const msg = evaluateJointTechnique(j.joint, j.deviation_deg, j.phase);
-      if (msg && !remarks.includes(msg)) {
-        remarks.push(msg);
-      }
-      if (remarks.length >= 2) break;
+    if (ranked.length > 0) {
+      const phaseAdvice = {
+        before_hit: 'Khi chuẩn bị đánh',
+        hit: 'Lúc chạm cầu',
+        after_hit: 'Sau khi đánh'
+      };
+      const top = ranked.slice(0, 2).map(j => {
+        const phase = phaseAdvice[j.phase] || 'Trong động tác';
+        return `${phase}, hãy ${describeJointCorrection(j.joint, j.deviation_deg)}`;
+      });
+      return `Để cải thiện ${strokeName}: ${top.join('; ')}. Tập chậm trước để quen tư thế, sau đó tăng dần tốc độ.`;
     }
 
-    if (stroke === 'smash') {
-      if (remarks.length > 0) return `Đập cầu chưa chuẩn: ${remarks.join(', ')}.`;
-      return numScore >= 80 ? 'Đập cầu đúng kỹ thuật, vào lực tốt.' : 'Đập cầu tạm ổn, cần giữ lực đều tay.';
-    }
-    if (stroke === 'lift') {
-      if (remarks.length > 0) return `Phông cầu chưa tối ưu: ${remarks.join(', ')}.`;
-      return numScore >= 80 ? 'Phông cầu đúng đà, độ sâu ổn định.' : 'Phông cầu tạm ổn, chú ý nhịp đẩy lực.';
-    }
-    if (stroke === 'drive') {
-      if (remarks.length > 0) return `Tạt cầu chưa gọn: ${remarks.join(', ')}.`;
-      return numScore >= 80 ? 'Tạt cầu nhanh và đúng tư thế.' : 'Tạt cầu tạm ổn, giữ mặt vợt ổn định hơn.';
-    }
-    if (stroke === 'net_shot') {
-      if (remarks.length > 0) return `Bỏ nhỏ chưa mượt: ${remarks.join(', ')}.`;
-      return numScore >= 80 ? 'Bỏ nhỏ khéo, kiểm soát cầu tốt.' : 'Bỏ nhỏ tạm ổn, điều chỉnh độ mềm cổ tay.';
-    }
-    if (stroke === 'block') {
-      if (remarks.length > 0) return `Chặn cầu chưa chắc: ${remarks.join(', ')}.`;
-      return numScore >= 80 ? 'Chặn cầu chắc chắn, giữ cầu gọn.' : 'Chặn cầu tạm ổn, giữ cổ tay vững hơn.';
+    if (overall != null && Number.isFinite(Number(overall))) {
+      return `Động tác ${strokeName} đang khá gần với mẫu tham chiếu. Hãy duy trì tư thế, nhịp vung vợt và điểm chạm cầu ổn định.`;
     }
 
-    return remarks.length > 0 ? remarks.join(', ') + '.' : 'Tư thế đánh khá chuẩn.';
+    return `Đã nhận diện được tư thế ${strokeName}, nhưng chưa đủ dữ liệu để xác định điểm cần chỉnh. Hãy thử quay video rõ toàn thân hơn.`;
   }
 
-  const conf = Number(
-    lastHit.confidence ||
-    lastHit.prob ||
-    lastHit.predictions?.[0]?.confidence ||
-    0
-  );
-  const confPct = Math.round((conf > 1 ? conf / 100 : conf) * 100);
-  const weak = confPct < 60;
+  const anglePhases = hitLike.score?.angles_by_phase ?? hitLike.angles_by_phase;
+  const hasMeasuredAngles = anglePhases && Object.values(anglePhases)
+    .some(phase => phase && Object.values(phase).some(value => value != null && Number.isFinite(Number(value))));
 
-  if (stroke === 'smash') {
-    return weak
-      ? 'Đập cầu chưa rõ nét, có thể còn thiếu lực hoặc chưa bắt cầu đúng điểm.'
-      : 'Đập cầu khá rõ lực, tư thế tương đối đúng.';
-  }
-  if (stroke === 'lift') {
-    return weak
-      ? 'Phông cầu còn hơi thiếu lực hoặc nhịp vung tay chưa thoát cầu.'
-      : 'Phông cầu tương đối ổn, quỹ đạo rõ.';
-  }
-  if (stroke === 'drive') {
-    return weak
-      ? 'Tạt cầu hơi vội hoặc thiếu lực đẩy ngang.'
-      : 'Tạt cầu khá gọn, nhịp tay tương đối ổn.';
-  }
-  if (stroke === 'net_shot') {
-    return weak
-      ? 'Bỏ nhỏ chưa thật sự mượt, cần kiểm soát lực nhẹ hơn.'
-      : 'Bỏ nhỏ khá gọn, cảm giác cầu ổn.';
-  }
-  if (stroke === 'block') {
-    return weak
-      ? 'Chặn cầu còn hơi lỏng tay hoặc chưa giữ vững mặt vợt.'
-      : 'Chặn cầu tương đối chắc, giữ nhịp ổn.';
+  if (hasMeasuredAngles) {
+    return `Đã phân tích tư thế ${strokeName}, nhưng chưa có mẫu tham chiếu phù hợp để đưa ra lời khuyên cụ thể. Hãy kiểm tra dữ liệu mẫu động tác.`;
   }
 
-  return weak ? 'Động tác đánh chưa rõ nét, cần căn chỉnh thêm.' : 'Động tác đánh tương đối chuẩn.';
+  return `Chưa nhìn rõ đủ các khớp ở thời điểm chạm cầu để góp ý động tác ${strokeName}. Hãy quay video sao cho thấy rõ toàn thân và không bị che khuất.`;
+}
+
+function isTechnicalAngleAdvice(text) {
+  const value = String(text || '');
+  return /theo góc tham chiếu|keyframe|mở\s*\/\s*tăng góc|thu gọn\s*\/\s*giảm góc|góc thêm\s*[-~]?\s*\d|\d+(?:\.\d+)?\s*°/i.test(value);
+}
+
+function getHumanFriendlyAdvice(hitLike, stroke, candidateText = '') {
+  const candidate = String(candidateText || '').trim();
+
+  // Keep already-natural coaching text, but never show legacy numeric angle reports.
+  if (candidate && !isTechnicalAngleAdvice(candidate)) {
+    return candidate;
+  }
+
+  const fallback = buildFallbackAngleAdvice(hitLike || {}, stroke || 'smash');
+  if (fallback && !isTechnicalAngleAdvice(fallback)) {
+    return fallback;
+  }
+
+  const strokeName = STROKE_LABELS[stroke]?.name || stroke || 'động tác';
+  return `Hãy thực hiện ${strokeName} chậm và đúng tư thế trước. Giữ cơ thể thăng bằng, phối hợp chân, thân người và tay nhịp nhàng; sau đó tăng dần tốc độ khi đã quen động tác.`;
+}
+
+async function fetchGeminiCoachAdvice(hitLike, stroke) {
+  const fallback = buildFallbackAngleAdvice(hitLike, stroke);
+  const scoreObj = hitLike.score || {};
+  const anglesByPhase = scoreObj.angles_by_phase ?? hitLike.angles_by_phase ?? null;
+  const jointDetails = scoreObj.joint_details ?? hitLike.joint_details ?? null;
+  const phaseScores = scoreObj.phase_scores ?? hitLike.phase_scores ?? null;
+  const overallScore = scoreObj.overall_score ?? hitLike.overall_score ?? null;
+
+  if (!anglesByPhase && (!jointDetails || jointDetails.length === 0)) {
+    return fallback;
+  }
+
+  try {
+    const r = await fetch('/api/coach-advice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stroke,
+        overall_score: overallScore,
+        phase_scores: phaseScores,
+        angles_by_phase: anglesByPhase,
+        joint_details: jointDetails,
+        hit_number: hitLike.hit_number ?? hitLike.hitNumber ?? null,
+        frame: hitLike.frame ?? null,
+        timestamp_seconds: hitLike.timestamp_seconds ?? null
+      })
+    });
+    if (!r.ok) return fallback;
+    const data = await r.json();
+    return getHumanFriendlyAdvice(hitLike, stroke, data?.advice || fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+function updateHitFeedbackInState(hitId, adviceText) {
+  if (!adviceText) return;
+  sessionHits = sessionHits.map(item => (item.id === hitId ? { ...item, feedback: adviceText } : item));
+  if (document.body.dataset.page === 'dashboard') {
+    renderSessionHitsTable();
+  }
+  if (getCurrentUser()) {
+    updateCurrentUser(user => {
+      user.hits = (user.hits || []).map(item => (item.id === hitId ? { ...item, feedback: adviceText } : item));
+    });
+    if (document.body.dataset.page === 'profile') {
+      renderHitHistory();
+    }
+  }
+}
+
+function renderSessionHitsTable() {
+  const tbody = document.getElementById('sessionHitsBody');
+  if (!tbody) return;
+  if (!sessionHits.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center; padding:16px;">Chưa có cú đánh nào được phân tích.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = sessionHits
+    .map(h => {
+      const meta = STROKE_LABELS[h.stroke] || { name: h.stroke, color: '#38bdf8' };
+      const timeText = h.timestamp_seconds != null
+        ? `${Number(h.timestamp_seconds).toFixed(2)}s (F${h.frame ?? '?'})`
+        : h.frame != null
+          ? `Frame ${h.frame}`
+          : h.time;
+      return `
+        <tr>
+          <td>#${escapeHtml(h.hit_number ?? '—')}</td>
+          <td>${escapeHtml(timeText)}</td>
+          <td><span class="badge" style="color:${meta.color}; border-color:${meta.color}55;">${escapeHtml(meta.name)}</span></td>
+          <td><strong>${escapeHtml(formatHitScore(h.overall_score))}</strong></td>
+          <td class="muted">${escapeHtml(getHumanFriendlyAdvice(h, h.stroke, h.feedback))}</td>
+        </tr>
+      `;
+    })
+    .join('');
 }
 
 function recordDetectedHitToUser(status) {
-  if (!status.last_hit || !getCurrentUser()) return;
-  const key = JSON.stringify(status.last_hit) + '|' + (status.video_name || '');
+  if (!status.last_hit) return;
+  const key = JSON.stringify(status.last_hit) + '|' + (status.video_name || '') + '|' + (status.session_id || '');
   if (key === lastSavedHitKey) return;
   lastSavedHitKey = key;
 
@@ -495,20 +568,36 @@ function recordDetectedHitToUser(status) {
     0.85
   );
   const overallScore = status.last_hit.score?.overall_score ?? status.last_hit.overall_score ?? null;
+  const initialAdvice = buildFallbackAngleAdvice(status.last_hit, stroke);
+  const hitId = 'h_' + Date.now() + '_' + (status.last_hit.hit_number || sessionHits.length + 1);
 
-  updateCurrentUser(user => {
-    user.hits = user.hits || [];
-    user.hits.unshift({
-      id: 'h_' + Date.now(),
-      time: new Date().toLocaleString('vi-VN'),
-      video: status.video_name || 'live_session.mp4',
-      frame: status.last_hit.frame ?? null,
-      timestamp_seconds: status.last_hit.timestamp_seconds ?? null,
-      stroke,
-      confidence: conf > 1 ? conf / 100 : conf,
-      overall_score: overallScore,
-      feedback: buildRealFeedback(status.last_hit, stroke)
+  const hitRecord = {
+    id: hitId,
+    hit_number: status.last_hit.hit_number ?? (sessionHits.length + 1),
+    time: new Date().toLocaleString('vi-VN'),
+    video: status.video_name || 'live_session.mp4',
+    frame: status.last_hit.frame ?? null,
+    timestamp_seconds: status.last_hit.timestamp_seconds ?? null,
+    stroke,
+    confidence: conf > 1 ? conf / 100 : conf,
+    overall_score: overallScore,
+    angles_by_phase: status.last_hit.score?.angles_by_phase ?? null,
+    joint_details: status.last_hit.score?.joint_details ?? [],
+    feedback: initialAdvice
+  };
+
+  sessionHits.unshift(hitRecord);
+  renderSessionHitsTable();
+
+  if (getCurrentUser()) {
+    updateCurrentUser(user => {
+      user.hits = user.hits || [];
+      user.hits.unshift(hitRecord);
     });
+  }
+
+  fetchGeminiCoachAdvice(status.last_hit, stroke).then(advice => {
+    updateHitFeedbackInState(hitId, advice);
   });
 }
 
@@ -567,6 +656,27 @@ async function refreshDashboard() {
     document.getElementById('frames').textContent = `${latest.processed_frames || 0} / ${latest.video_frames || 0}`;
     document.getElementById('target').textContent = latest.target_id ?? '—';
     document.getElementById('event').textContent = latest.event || '—';
+
+    const latestStrokeEl = document.getElementById('latestStroke');
+    const latestScoreEl = document.getElementById('latestScore');
+    if (latest.last_hit) {
+      const rawStroke = (
+        latest.last_hit.stroke ||
+        latest.last_hit.predictions?.[0]?.class ||
+        ''
+      ).toLowerCase();
+      const scoreVal = latest.last_hit.score?.overall_score ?? latest.last_hit.overall_score;
+      if (latestStrokeEl) {
+        latestStrokeEl.textContent = STROKE_LABELS[rawStroke]?.name || (rawStroke || '—');
+      }
+      if (latestScoreEl) {
+        latestScoreEl.textContent = formatHitScore(scoreVal);
+      }
+    } else {
+      if (latestStrokeEl) latestStrokeEl.textContent = '—';
+      if (latestScoreEl) latestScoreEl.textContent = '—';
+    }
+
     document.getElementById('hit').textContent = latest.last_hit ? JSON.stringify(latest.last_hit, null, 2) : 'No hit detected yet.';
 
     recordDetectedHitToUser(latest);
@@ -808,33 +918,28 @@ function renderHitHistory() {
   tbody.innerHTML = rows
     .map(h => {
       const meta = STROKE_LABELS[h.stroke] || { name: h.stroke, color: '#38bdf8' };
-      const confPct = Math.round((Number(h.confidence) || 0) * 100);
+      const scoreText = formatHitScore(h.overall_score);
       let displayFeedback = h.feedback || '';
       if (
         !displayFeedback ||
+        isTechnicalAngleAdvice(displayFeedback) ||
         OLD_STATIC_TIPS.has(displayFeedback) ||
         displayFeedback.startsWith('Nhận diện ') ||
         displayFeedback.startsWith('Điểm góc vàng') ||
-        displayFeedback.startsWith('Điểm dáng:')
+        displayFeedback.startsWith('Điểm dáng:') ||
+        displayFeedback.startsWith('Đập cầu chưa chuẩn') ||
+        displayFeedback.startsWith('Chặn cầu chưa chắc')
       ) {
-        displayFeedback = buildRealFeedback(
-          {
-            stroke: h.stroke,
-            confidence: h.confidence,
-            overall_score: h.overall_score,
-            frame: h.frame,
-            timestamp_seconds: h.timestamp_seconds,
-            score: h.overall_score != null ? { overall_score: h.overall_score, joint_details: [] } : null
-          },
-          h.stroke
-        );
+        displayFeedback = getHumanFriendlyAdvice(h, h.stroke, '');
+      } else {
+        displayFeedback = getHumanFriendlyAdvice(h, h.stroke, displayFeedback);
       }
       return `
         <tr>
           <td>${escapeHtml(h.time)}</td>
           <td><code>${escapeHtml(h.video)}</code></td>
           <td><span class="badge" style="color:${meta.color}; border-color:${meta.color}55;">${escapeHtml(meta.name)}</span></td>
-          <td><strong>${confPct}%</strong></td>
+          <td><strong>${escapeHtml(scoreText)}</strong></td>
           <td class="muted">${escapeHtml(displayFeedback)}</td>
         </tr>
       `;
@@ -1041,6 +1146,8 @@ async function openVideoDetails(videoId, filename, title, playUrl, note) {
       stroke: h.stroke,
       confidence: h.confidence,
       overall_score: h.overall_score ?? null,
+      angles_by_phase: h.angles_by_phase ?? null,
+      joint_details: h.joint_details ?? [],
       worst_joints: [],
       feedback: h.feedback
     }));
@@ -1103,37 +1210,29 @@ async function openVideoDetails(videoId, filename, title, playUrl, note) {
   const hitRowsHtml = totalHits === 0
     ? `<tr><td colspan="5" class="muted" style="text-align:center; padding:16px;">Video này chưa có dữ liệu cú đánh nào được AI ghi nhận.</td></tr>`
     : hitsList
-        .map(h => {
+        .map((h, idx) => {
           const meta = STROKE_LABELS[h.stroke] || { name: h.stroke || '—', color: '#38bdf8' };
-          const confPct = Math.round((Number(h.confidence) || 0) * 100);
           const timeText = h.timestamp_seconds != null
             ? `${Number(h.timestamp_seconds).toFixed(2)}s (F${h.frame ?? '?'})`
             : h.frame != null
               ? `Frame ${h.frame}`
               : '—';
-          const scoreText = h.overall_score != null ? `${h.overall_score} / 100` : '—';
+          const scoreText = formatHitScore(h.overall_score);
+          const adviceCellId = `detail_advice_${idx}`;
+          const initialAdvice = getHumanFriendlyAdvice(h, h.stroke, h.feedback);
 
-          let detailCell = '';
-          if (Array.isArray(h.worst_joints) && h.worst_joints.length > 0) {
-            detailCell = h.worst_joints
-              .map(j => {
-                const jName = JOINT_LABELS[j.joint] || j.joint;
-                const pName = PHASE_LABELS[j.phase] || j.phase;
-                const sign = j.deviation_deg >= 0 ? '+' : '';
-                return `<span class="joint-tag">${escapeHtml(jName)} (${escapeHtml(pName)}): ${j.actual_angle_deg}° (lệch ${sign}${j.deviation_deg}°)</span>`;
-              })
-              .join('');
-          } else {
-            detailCell = `<span class="muted">${escapeHtml(h.feedback || 'Không có dữ liệu góc khớp')}</span>`;
-          }
+          fetchGeminiCoachAdvice(h, h.stroke).then(adv => {
+            const cell = document.getElementById(adviceCellId);
+            if (cell && adv) cell.textContent = getHumanFriendlyAdvice(h, h.stroke, adv);
+          });
 
           return `
             <tr>
               <td>#${escapeHtml(h.hit_number ?? '—')}</td>
               <td>${escapeHtml(timeText)}</td>
               <td><span class="badge" style="color:${meta.color}; border-color:${meta.color}55;">${escapeHtml(meta.name)}</span></td>
-              <td><strong>${confPct}%</strong> · ${escapeHtml(scoreText)}</td>
-              <td>${detailCell}</td>
+              <td><strong>${escapeHtml(scoreText)}</strong></td>
+              <td class="muted" id="${adviceCellId}">${escapeHtml(initialAdvice)}</td>
             </tr>
           `;
         })
@@ -1151,7 +1250,7 @@ async function openVideoDetails(videoId, filename, title, playUrl, note) {
       </div>
       <div class="metric-card">
         <div class="metric-label">Điểm góc vàng TB</div>
-        <div class="metric-value">${avgScore != null ? `${avgScore} / 100` : '—'}</div>
+        <div class="metric-value">${avgScore != null ? formatHitScore(avgScore) : '—'}</div>
       </div>
     </div>
 
@@ -1170,9 +1269,9 @@ async function openVideoDetails(videoId, filename, title, playUrl, note) {
             <tr>
               <th>Cú</th>
               <th>Thời điểm</th>
-              <th>Đường cầu</th>
-              <th>Tin cậy · Điểm</th>
-              <th>Chi tiết góc khớp lệch nhiều nhất</th>
+              <th>Động tác</th>
+              <th>Điểm của cú đánh</th>
+              <th>Lời khuyên sửa động tác</th>
             </tr>
           </thead>
           <tbody>${hitRowsHtml}</tbody>
@@ -1365,6 +1464,58 @@ document.addEventListener('click', () => {
   closeAllVideoMenus();
 });
 
+let previewRequestInFlight = false;
+
+async function updateCameraPreview() {
+  const livePreview = document.getElementById('livePreview');
+  const previewStatus = document.getElementById('previewStatus');
+  if (!livePreview || !previewStatus || previewRequestInFlight) return;
+
+  previewRequestInFlight = true;
+  try {
+    const response = await fetch(
+      '/api/pi/preview.jpg?t=' + Date.now(),
+      { cache: 'no-store' }
+    );
+
+    if (response.status === 204) {
+      const oldUrl = livePreview.dataset.objectUrl;
+      if (oldUrl) {
+        URL.revokeObjectURL(oldUrl);
+        delete livePreview.dataset.objectUrl;
+      }
+      livePreview.removeAttribute('src');
+
+      const busyPhases = ['recording_starting', 'recording', 'waiting_upload', 'uploading'];
+      previewStatus.textContent = busyPhases.includes(latest.phase)
+        ? 'Preview paused during recording / upload'
+        : 'Waiting for camera...';
+      return;
+    }
+
+    if (!response.ok) {
+      throw new Error('Preview unavailable');
+    }
+
+    const blob = await response.blob();
+    const imageUrl = URL.createObjectURL(blob);
+    const oldUrl = livePreview.dataset.objectUrl;
+
+    livePreview.src = imageUrl;
+    livePreview.dataset.objectUrl = imageUrl;
+
+    if (oldUrl) {
+      URL.revokeObjectURL(oldUrl);
+    }
+
+    previewStatus.textContent = 'Camera connected';
+  } catch {
+    previewStatus.textContent = 'Camera connection lost';
+  } finally {
+    previewRequestInFlight = false;
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   purgeMockDataFromStorage();
   renderNavbarUser();
@@ -1372,6 +1523,8 @@ document.addEventListener('DOMContentLoaded', () => {
   if (page === 'dashboard') {
     refreshDashboard();
     setInterval(refreshDashboard, 600);
+    updateCameraPreview();
+    setInterval(updateCameraPreview, 500);
   } else if (page === 'profile') {
     renderProfile();
     syncServerVideos();

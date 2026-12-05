@@ -68,9 +68,56 @@
         <div class="stat"><span>Last event</span><span id="event">Ready</span></div>
 
         <h3 style="margin-top: 18px;">Latest detected hit</h3>
+        <div class="stat"><span>Stroke</span><span id="latestStroke">—</span></div>
+        <div class="stat"><span>Điểm của cú đánh</span><strong id="latestScore">—</strong></div>
         <pre class="hit" id="hit">No hit detected yet.</pre>
       </aside>
     </div>
+
+    <section class="panel">
+      <h3>Điểm &amp; lời khuyên sửa động tác từng cú đánh</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Cú #</th>
+              <th>Thời điểm</th>
+              <th>Động tác</th>
+              <th>Điểm của cú đánh</th>
+              <th>Lời khuyên sửa động tác (theo góc tham khảo)</th>
+            </tr>
+          </thead>
+          <tbody id="sessionHitsBody">
+            <tr>
+              <td colspan="5" class="muted" style="text-align:center; padding:16px;">Chưa có cú đánh nào được phân tích.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="camera-preview">
+        <h3>Camera Preview</h3>
+        <img
+          id="livePreview"
+          src=""
+          alt="Waiting for Raspberry Pi camera..."
+          style="
+            width: 100%;
+            max-width: 900px;
+            aspect-ratio: 16 / 9;
+            object-fit: contain;
+            background: #111;
+            border-radius: 10px;
+            display: block;
+          "
+        />
+        <p id="previewStatus" class="muted" style="margin: 10px 0 0;">
+          Waiting for camera...
+        </p>
+      </div>
+    </section>
 
     <div class="panel">
       <h3>Workflow</h3>
@@ -85,6 +132,6 @@
     </div>
   </main>
 
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>
