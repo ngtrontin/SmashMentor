@@ -6,9 +6,11 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
@@ -21,12 +23,14 @@ import tensorflow as tf
 import torch
 import torch.nn as nn
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from ultralytics import YOLO
+
+import database as db
 
 ROOT = Path(__file__).resolve().parent
 POSE_MODEL_PATH = ROOT / "yolov8n-pose.pt"
@@ -140,32 +144,183 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-state_lock = threading.RLock()
-selection_condition = threading.Condition(state_lock)
+db.init_db()
 
-state = {
-    "phase": "idle",
-    "event": "Server ready. Start the Raspberry Pi camera client, then press START.",
-    "session_id": None,
-    "recording_requested": False,
-    "pi_last_seen": 0.0,
-    "video_name": None,
-    "video_path": None,
-    "video_fps": 0.0,
-    "video_frames": 0,
-    "processed_frames": 0,
-    "progress": 0.0,
-    "target_id": None,
-    "selection_required": False,
-    "selection_reason": None,
-    "detections": [],
-    "jpeg": None,
-    "preview_jpeg": None,
-    "last_hit": None,
-    "error": None,
-    "skip_frames": 0,
-    "skip_ignored_ids": set(),
+SESSION_COOKIE_NAME = "smash_token"
+GUEST_LEAVE_GRACE_SEC = 45.0
+GUEST_IDLE_EXPIRE_SEC = 180.0
+SELECTION_IDLE_TIMEOUT_SEC = 900.0
+PI_ONLINE_TIMEOUT_SEC = 6.0
+PI_START_ACK_TIMEOUT_SEC = 10.0
+PI_RECORDING_DISCONNECT_SEC = 12.0
+PI_UPLOAD_WAIT_TIMEOUT_SEC = 30.0
+ACTIVE_SESSION_PHASES = {
+    "recording_starting",
+    "recording",
+    "waiting_upload",
+    "uploading",
+    "processing",
+    "waiting_selection",
 }
+
+sessions_registry_lock = threading.RLock()
+owner_sessions: dict[str, dict] = {}
+pi_lock = threading.RLock()
+model_infer_lock = threading.Lock()
+guest_lock = threading.Lock()
+guest_registry: dict[str, dict[str, float | None]] = {}
+_guest_cleanup_started = False
+
+pi_state = {
+    "pi_last_seen": 0.0,
+    "preview_jpeg": None,
+    "recording_requested": False,
+    "session_id": None,
+    "owner_id": None,
+}
+
+
+def _make_owner_session(owner_id: str) -> dict:
+    lock = threading.RLock()
+    return {
+        "owner_id": owner_id,
+        "lock": lock,
+        "condition": threading.Condition(lock),
+        "phase": "idle",
+        "phase_started_at": 0.0,
+        "event": "Server ready. Start the Raspberry Pi camera client, then press START.",
+        "session_id": None,
+        "video_db_id": None,
+        "video_name": None,
+        "video_path": None,
+        "video_fps": 0.0,
+        "video_frames": 0,
+        "processed_frames": 0,
+        "progress": 0.0,
+        "target_id": None,
+        "selection_required": False,
+        "selection_reason": None,
+        "detections": [],
+        "jpeg": None,
+        "last_hit": None,
+        "error": None,
+        "skip_frames": 0,
+        "skip_ignored_ids": set(),
+        "worker_thread": None,
+    }
+
+
+def _get_owner_session(owner_id: str) -> dict:
+    with sessions_registry_lock:
+        sess = owner_sessions.get(owner_id)
+        if sess is None:
+            sess = _make_owner_session(owner_id)
+            owner_sessions[owner_id] = sess
+        return sess
+
+
+def _cancel_owner_session(sess: dict, *, reset_to_idle: bool = True, join_timeout: float = 1.5) -> None:
+    worker = None
+    old_video_name = None
+    old_video_db_id = None
+    with sess["condition"]:
+        old_phase = sess["phase"]
+        old_video_name = sess["video_name"]
+        old_video_db_id = sess["video_db_id"]
+        worker = sess.get("worker_thread")
+        sess["phase"] = "stopping"
+        sess["session_id"] = None
+        sess["selection_required"] = False
+        sess["selection_reason"] = None
+        sess["target_id"] = None
+        sess["condition"].notify_all()
+
+    with pi_lock:
+        if pi_state["owner_id"] == sess["owner_id"]:
+            pi_state["recording_requested"] = False
+            pi_state["session_id"] = None
+            pi_state["owner_id"] = None
+
+    if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+        worker.join(timeout=join_timeout)
+
+    if old_video_db_id is not None and old_video_name and old_phase in {"uploading", "processing", "waiting_selection"}:
+        try:
+            db.update_video_analysis_status(
+                old_video_name,
+                status="completed",
+                note="Phiên phân tích đã dừng sớm bởi người dùng.",
+            )
+        except Exception:
+            pass
+
+    if reset_to_idle:
+        with sess["condition"]:
+            sess.update({
+                "phase": "idle",
+                "phase_started_at": time.time(),
+                "event": "Phiên làm việc đã được đặt lại. Sẵn sàng tải video mới hoặc ghi hình.",
+                "session_id": None,
+                "video_db_id": None,
+                "target_id": None,
+                "selection_required": False,
+                "selection_reason": None,
+                "detections": [],
+                "jpeg": None,
+                "error": None,
+                "skip_frames": 0,
+                "skip_ignored_ids": set(),
+                "worker_thread": None,
+            })
+            sess["condition"].notify_all()
+
+
+def _check_and_recover_pi_timeouts(sess: dict) -> None:
+    """Tự động thoát khỏi trạng thái treo nếu Raspberry Pi mất kết nối hoặc không phản hồi."""
+    now = time.time()
+    with pi_lock:
+        pi_last_seen = float(pi_state["pi_last_seen"] or 0.0)
+
+    abort_msg = None
+    with sess["lock"]:
+        phase = sess["phase"]
+        started_at = float(sess.get("phase_started_at") or now)
+
+        if phase == "recording_starting":
+            if (now - pi_last_seen) >= PI_ONLINE_TIMEOUT_SEC or (now - started_at) >= PI_START_ACK_TIMEOUT_SEC:
+                abort_msg = (
+                    "Không thể kết nối tới Raspberry Pi để bắt đầu ghi hình. "
+                    "Phiên đã tự động hủy."
+                )
+        elif phase == "recording":
+            if (now - pi_last_seen) >= PI_RECORDING_DISCONNECT_SEC:
+                abort_msg = (
+                    "Mất kết nối với Raspberry Pi trong lúc ghi hình. "
+                    "Đã tự động dừng phiên để tránh treo."
+                )
+        elif phase == "waiting_upload":
+            if pi_last_seen <= 0.0 or (now - started_at) >= PI_UPLOAD_WAIT_TIMEOUT_SEC:
+                abort_msg = (
+                    "Quá thời gian chờ Raspberry Pi tải video lên (mất kết nối hoặc lỗi trên Pi). "
+                    "Đã tự động hủy chờ."
+                )
+
+        if abort_msg:
+            sess.update({
+                "phase": "error",
+                "phase_started_at": now,
+                "error": abort_msg,
+                "event": abort_msg,
+                "session_id": None,
+                "selection_required": False,
+            })
+
+    if abort_msg:
+        with pi_lock:
+            if pi_state["owner_id"] == sess["owner_id"]:
+                pi_state["recording_requested"] = False
+                pi_state["session_id"] = None
+                pi_state["owner_id"] = None
 
 pose_model = None
 hit_model = None
@@ -208,8 +363,184 @@ class CoachAdviceRequest(BaseModel):
     angles_by_phase: dict | None = None
     joint_details: list | None = None
     hit_number: int | None = None
+    hit_id: int | None = None
     frame: int | None = None
     timestamp_seconds: float | None = None
+
+
+class RegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    height: float = 172.0
+    weight: float = 65.0
+    hand: str = "Tay phải"
+    level: str = "Trung bình - Khá"
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: str
+    height: float
+    weight: float
+    hand: str
+    level: str
+    goal: str = ""
+
+
+def _get_auth_token(request: Request) -> str | None:
+    cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+    if cookie_token:
+        return cookie_token.strip()
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    query_token = request.query_params.get("token")
+    if query_token:
+        return query_token.strip()
+    return None
+
+
+def _sanitize_guest_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if cleaned.startswith("guest:"):
+        cleaned = cleaned[6:]
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", cleaned)[:64]
+    return cleaned or None
+
+
+def _get_authenticated_user(request: Request) -> dict | None:
+    token = _get_auth_token(request)
+    if not token:
+        return None
+    return db.get_user_by_token(token)
+
+
+def _resolve_owner_optional(
+    request: Request,
+    explicit_guest_id: str | None = None,
+) -> tuple[str | None, dict | None]:
+    user = _get_authenticated_user(request)
+    if user is not None:
+        return user["owner_id"], user
+
+    raw_guest = (
+        explicit_guest_id
+        or request.headers.get("X-Guest-Id")
+        or request.query_params.get("guest_id")
+    )
+    if not raw_guest:
+        raw_owner = request.query_params.get("owner", "")
+        if raw_owner.startswith("guest:"):
+            raw_guest = raw_owner
+    guest_id = _sanitize_guest_id(raw_guest)
+    if guest_id:
+        with guest_lock:
+            entry = guest_registry.get(guest_id)
+            if entry is None:
+                guest_registry[guest_id] = {"last_seen": time.time(), "leaving_at": None}
+            else:
+                entry["last_seen"] = time.time()
+        return f"guest:{guest_id}", None
+    return None, None
+
+
+def _resolve_owner_required(
+    request: Request,
+    explicit_guest_id: str | None = None,
+) -> tuple[str, dict | None]:
+    owner_id, user = _resolve_owner_optional(request, explicit_guest_id)
+    if owner_id is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Vui lòng đăng nhập hoặc khởi tạo phiên làm việc trước.",
+        )
+    return owner_id, user
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        max_age=db.SESSION_TTL_DAYS * 86400,
+    )
+
+
+def _clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+
+
+def _cleanup_guest_data(guest_id: str) -> int:
+    clean_gid = _sanitize_guest_id(guest_id)
+    if not clean_gid:
+        return 0
+    owner_id = f"guest:{clean_gid}"
+
+    with sessions_registry_lock:
+        sess = owner_sessions.get(owner_id)
+    if sess is not None:
+        with sess["lock"]:
+            if sess["phase"] in {"recording_starting", "recording", "waiting_upload", "uploading", "processing"}:
+                return 0
+        _cancel_owner_session(sess, reset_to_idle=True, join_timeout=2.0)
+        with sessions_registry_lock:
+            owner_sessions.pop(owner_id, None)
+
+    removed_videos = db.list_and_delete_owner_videos(owner_id)
+    for item in removed_videos:
+        safe_name = Path(item["filename"]).name
+        video_path = UPLOAD_DIR / safe_name
+        if video_path.exists() and video_path.is_file():
+            video_path.unlink(missing_ok=True)
+        for folder in find_match_result_folders(safe_name):
+            shutil.rmtree(folder, ignore_errors=True)
+    return len(removed_videos)
+
+
+def _guest_cleanup_loop():
+    while True:
+        time.sleep(15)
+        now = time.time()
+        expired: list[str] = []
+        with guest_lock:
+            for gid, info in list(guest_registry.items()):
+                leaving_at = info.get("leaving_at")
+                last_seen = float(info.get("last_seen") or 0.0)
+                if leaving_at is not None and (now - leaving_at) >= GUEST_LEAVE_GRACE_SEC:
+                    expired.append(gid)
+                elif (now - last_seen) >= GUEST_IDLE_EXPIRE_SEC:
+                    expired.append(gid)
+            for gid in expired:
+                guest_registry.pop(gid, None)
+        for gid in expired:
+            try:
+                _cleanup_guest_data(gid)
+            except Exception as exc:
+                print(f"[GUEST CLEANUP ERROR] {gid}: {exc}")
+
+
+def _ensure_guest_cleanup_worker():
+    global _guest_cleanup_started
+    if not _guest_cleanup_started:
+        _guest_cleanup_started = True
+        threading.Thread(target=_guest_cleanup_loop, daemon=True).start()
+
+
+def _video_stream_url(filename: str, owner_id: str | None) -> str:
+    base = f"/api/videos/{urllib.parse.quote(filename)}/stream"
+    if owner_id and owner_id.startswith("guest:"):
+        gid = owner_id.split(":", 1)[1]
+        return f"{base}?guest_id={urllib.parse.quote(gid)}"
+    return base
 
 
 def load_models():
@@ -307,10 +638,12 @@ def classify(sequence):
             axis=0,
         )
 
-    probabilities = classifier.predict(
-        normalize_classifier(sequence)[None, ...],
-        verbose=0,
-    )[0]
+    normalized_batch = normalize_classifier(sequence)[None, ...]
+    with model_infer_lock:
+        probabilities = classifier.predict(
+            normalized_batch,
+            verbose=0,
+        )[0]
 
     top = np.argsort(probabilities)[::-1][:3]
 
@@ -894,16 +1227,22 @@ def _call_gemini_advice(req: CoachAdviceRequest, rows: list) -> str | None:
 
 
 @app.post("/api/coach-advice")
-def generate_coach_advice(req: CoachAdviceRequest):
+def generate_coach_advice(req: CoachAdviceRequest, request: Request):
+    owner_id, _ = _resolve_owner_optional(request)
     stroke = (req.stroke or "smash").strip().lower()
     rows = _build_enriched_comparisons(req)
     gemini_text = _call_gemini_advice(req, rows)
 
     if gemini_text:
+        if req.hit_id is not None and owner_id:
+            db.update_hit_advice(req.hit_id, owner_id, gemini_text)
         return {"advice": gemini_text, "source": f"gemini:{GEMINI_MODEL}"}
 
+    fallback = _rule_based_advice(stroke, req.overall_score, rows)
+    if req.hit_id is not None and owner_id:
+        db.update_hit_advice(req.hit_id, owner_id, fallback)
     return {
-        "advice": _rule_based_advice(stroke, req.overall_score, rows),
+        "advice": fallback,
         "source": "rule_fallback",
         "reason": "missing_api_key_or_gemini_request_failed",
     }
@@ -1248,9 +1587,9 @@ def encode_annotated_frame(frame, detections, target_id=None, ignored_ids=None):
     return encoded.tobytes() if ok else None
 
 
-def publish_selection_frame(frame, detections, reason):
-    with state_lock:
-        ignored_ids = set(state.get("skip_ignored_ids", set()))
+def publish_selection_frame(sess: dict, session_id: str, frame, detections, reason):
+    with sess["lock"]:
+        ignored_ids = set(sess.get("skip_ignored_ids", set()))
 
     jpeg = encode_annotated_frame(
         frame,
@@ -1258,33 +1597,48 @@ def publish_selection_frame(frame, detections, reason):
         ignored_ids=ignored_ids,
     )
 
-    with selection_condition:
-        state["phase"] = "waiting_selection"
-        state["selection_required"] = True
-        state["selection_reason"] = reason
-        state["target_id"] = None
-        state["detections"] = detections
-        state["jpeg"] = jpeg
-        state["event"] = reason
-
-        selection_condition.notify_all()
-
-        while (
-            state["phase"] == "waiting_selection"
-            and state["target_id"] is None
-        ):
-            selection_condition.wait(timeout=0.5)
-
-        if state["phase"] == "stopping":
+    deadline = time.monotonic() + SELECTION_IDLE_TIMEOUT_SEC
+    with sess["condition"]:
+        if sess["session_id"] != session_id or sess["phase"] == "stopping":
             return None
 
-        if state["target_id"] is None:
+        sess["phase"] = "waiting_selection"
+        sess["selection_required"] = True
+        sess["selection_reason"] = reason
+        sess["target_id"] = None
+        sess["detections"] = detections
+        sess["jpeg"] = jpeg
+        sess["event"] = reason
+
+        sess["condition"].notify_all()
+
+        while (
+            sess["session_id"] == session_id
+            and sess["phase"] == "waiting_selection"
+            and sess["target_id"] is None
+        ):
+            if time.monotonic() >= deadline:
+                sess["phase"] = "stopping"
+                sess["event"] = "Phiên chọn người chơi đã hết thời gian chờ."
+                return None
+            sess["condition"].wait(timeout=0.5)
+
+        if sess["session_id"] != session_id or sess["phase"] == "stopping":
+            return None
+
+        if sess["target_id"] is None:
             return -1
 
-        return state["target_id"]
+        return sess["target_id"]
 
 
-def process_video(video_path: Path, session_id: str):
+def process_video(
+    sess: dict,
+    video_path: Path,
+    session_id: str,
+    owner_id: str | None = None,
+    video_db_id: int | None = None,
+):
     history = deque(maxlen=max(hit_window, POSE_FRAMES))
     pose_buffer = deque(maxlen=120)
     pending_hit = None
@@ -1295,6 +1649,7 @@ def process_video(video_path: Path, session_id: str):
     frame_no = 0
     current_target_id = None
     has_selected_once = False
+    cancelled = False
 
     cap = cv2.VideoCapture(str(video_path))
 
@@ -1304,384 +1659,414 @@ def process_video(video_path: Path, session_id: str):
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
 
-    with state_lock:
-        state["video_frames"] = total_frames
-        state["video_fps"] = fps
-        state["processed_frames"] = 0
-        state["progress"] = 0.0
-        state["phase"] = "processing"
-        state["skip_frames"] = 0
-        state["skip_ignored_ids"] = set()
-        state["event"] = (
+    with sess["lock"]:
+        if sess["session_id"] != session_id or sess["phase"] == "stopping":
+            cap.release()
+            return
+        sess["video_frames"] = total_frames
+        sess["video_fps"] = fps
+        sess["processed_frames"] = 0
+        sess["progress"] = 0.0
+        sess["phase"] = "processing"
+        sess["skip_frames"] = 0
+        sess["skip_ignored_ids"] = set()
+        sess["event"] = (
             "Video uploaded. Starting frame-by-frame AI analysis..."
         )
 
+    # Mỗi phiên phân tích dùng một instance YOLO riêng để ByteTrack ID không bị lẫn giữa các tài khoản.
+    with model_infer_lock:
+        local_pose_model = YOLO(str(POSE_MODEL_PATH))
+
     try:
-        predictor = getattr(pose_model, "predictor", None)
-        trackers = getattr(predictor, "trackers", None)
+        while True:
+            with sess["lock"]:
+                if (
+                    sess["session_id"] != session_id
+                    or sess["phase"] == "stopping"
+                ):
+                    cancelled = True
+                    break
 
-        if trackers:
-            for tracker in trackers:
-                if hasattr(tracker, "reset"):
-                    tracker.reset()
-    except Exception:
-        pass
+            ok, frame = cap.read()
 
-    while True:
-        with state_lock:
-            if (
-                state["session_id"] != session_id
-                or state["phase"] == "stopping"
-            ):
+            if not ok:
                 break
 
-        ok, frame = cap.read()
+            frame_no += 1
 
-        if not ok:
-            break
+            with sess["lock"]:
+                skip_now = sess["skip_frames"] > 0
 
-        frame_no += 1
-
-        with state_lock:
-            skip_now = state["skip_frames"] > 0
+                if skip_now:
+                    sess["skip_frames"] -= 1
+                    sess["processed_frames"] = frame_no
+                    sess["progress"] = (
+                        round((frame_no / total_frames) * 100, 2)
+                        if total_frames
+                        else 0.0
+                    )
+                    sess["event"] = (
+                        f"Skipping frames... ({frame_no}/{total_frames})"
+                    )
 
             if skip_now:
-                state["skip_frames"] -= 1
-                state["processed_frames"] = frame_no
-                state["progress"] = (
+                continue
+
+            height, width = frame.shape[:2]
+
+            with model_infer_lock:
+                result = local_pose_model.track(
+                    frame,
+                    persist=True,
+                    tracker="bytetrack.yaml",
+                    conf=YOLO_CONF,
+                    imgsz=YOLO_IMGSZ,
+                    verbose=False,
+                    device=DEVICE,
+                )[0]
+
+            detections, tracked = make_detections(result)
+
+            with sess["lock"]:
+                sess["processed_frames"] = frame_no
+                sess["progress"] = (
                     round((frame_no / total_frames) * 100, 2)
                     if total_frames
                     else 0.0
                 )
-                state["event"] = (
-                    f"Skipping frames... ({frame_no}/{total_frames})"
+                sess["detections"] = detections
+                ignored_ids = set(sess["skip_ignored_ids"])
+
+            if current_target_id is None:
+                if not detections:
+                    with sess["lock"]:
+                        if sess["session_id"] == session_id and sess["phase"] != "stopping":
+                            sess["phase"] = "processing"
+                            sess["selection_required"] = False
+                            sess["target_id"] = None
+                            sess["event"] = (
+                                f"Frame {frame_no}: No player detected, auto-skipping..."
+                            )
+                    continue
+
+                if should_skip_until_id_change(tracked, ignored_ids):
+                    with sess["lock"]:
+                        if sess["session_id"] == session_id and sess["phase"] != "stopping":
+                            sess["phase"] = "processing"
+                            sess["selection_required"] = False
+                            sess["target_id"] = None
+                            sess["event"] = (
+                                f"Frame {frame_no}: Auto-skipping unchanged IDs "
+                                f"{sorted(tracked.keys())} (waiting for new ID)..."
+                            )
+                    continue
+
+                reason = (
+                    "SELECT A PLAYER TO START ANALYSIS"
+                    if not has_selected_once
+                    else "ID CHANGED - SELECT A PLAYER OR SKIP"
+                    if ignored_ids
+                    else "TARGET LOST - SELECT A PLAYER OR SKIP"
                 )
 
-        if skip_now:
-            continue
+                selected = publish_selection_frame(
+                    sess,
+                    session_id,
+                    frame,
+                    detections,
+                    reason,
+                )
 
-        height, width = frame.shape[:2]
+                if selected is None:
+                    cancelled = True
+                    break
 
-        result = pose_model.track(
-            frame,
-            persist=True,
-            tracker="bytetrack.yaml",
-            conf=YOLO_CONF,
-            imgsz=YOLO_IMGSZ,
-            verbose=False,
-            device=DEVICE,
-        )[0]
+                if selected == -1:
+                    continue
 
-        detections, tracked = make_detections(result)
+                current_target_id = selected
+                has_selected_once = True
 
-        with state_lock:
-            state["processed_frames"] = frame_no
-            state["progress"] = (
-                round((frame_no / total_frames) * 100, 2)
-                if total_frames
-                else 0.0
-            )
-            state["detections"] = detections
-            ignored_ids = set(state["skip_ignored_ids"])
+                with sess["lock"]:
+                    sess["skip_ignored_ids"] = set()
 
-        if current_target_id is None:
-            if not detections:
-                with state_lock:
-                    state["phase"] = "processing"
-                    state["selection_required"] = False
-                    state["target_id"] = None
-                    state["event"] = (
-                        f"Frame {frame_no}: No player detected, auto-skipping..."
-                    )
-                continue
-
-            if should_skip_until_id_change(tracked, ignored_ids):
-                with state_lock:
-                    state["phase"] = "processing"
-                    state["selection_required"] = False
-                    state["target_id"] = None
-                    state["event"] = (
-                        f"Frame {frame_no}: Auto-skipping unchanged IDs "
-                        f"{sorted(tracked.keys())} (waiting for new ID)..."
-                    )
-                continue
-
-            reason = (
-                "SELECT A PLAYER TO START ANALYSIS"
-                if not has_selected_once
-                else "ID CHANGED - SELECT A PLAYER OR SKIP"
-                if ignored_ids
-                else "TARGET LOST - SELECT A PLAYER OR SKIP"
-            )
-
-            selected = publish_selection_frame(
-                frame,
-                detections,
-                reason,
-            )
-
-            if selected is None:
-                break
-
-            if selected == -1:
-                continue
-
-            current_target_id = selected
-            has_selected_once = True
-
-            with state_lock:
-                state["skip_ignored_ids"] = set()
-
-            clear_temporal_state(history, candidate_state)
-            last_hit_frame = -10**9
-
-        target_item = tracked.get(current_target_id)
-
-        if target_item is None:
-            clear_temporal_state(history, candidate_state)
-            pending_hit = None
-            current_target_id = None
-
-            if not detections:
-                with state_lock:
-                    state["phase"] = "processing"
-                    state["selection_required"] = False
-                    state["target_id"] = None
-                    state["event"] = (
-                        f"Frame {frame_no}: No player detected, auto-skipping..."
-                    )
-                continue
-
-            selected = publish_selection_frame(
-                frame,
-                detections,
-                "TARGET LOST - SELECT A PLAYER OR SKIP",
-            )
-
-            if selected is None:
-                break
-
-            if selected == -1:
-                continue
-
-            current_target_id = selected
-            has_selected_once = True
-
-            with state_lock:
-                state["skip_ignored_ids"] = set()
-
-            clear_temporal_state(history, candidate_state)
-            last_hit_frame = -10**9
+                clear_temporal_state(history, candidate_state)
+                last_hit_frame = -10**9
 
             target_item = tracked.get(current_target_id)
 
             if target_item is None:
+                clear_temporal_state(history, candidate_state)
+                pending_hit = None
                 current_target_id = None
-                continue
 
-        kp, box = target_item
+                if not detections:
+                    with sess["lock"]:
+                        if sess["session_id"] == session_id and sess["phase"] != "stopping":
+                            sess["phase"] = "processing"
+                            sess["selection_required"] = False
+                            sess["target_id"] = None
+                            sess["event"] = (
+                                f"Frame {frame_no}: No player detected, auto-skipping..."
+                            )
+                    continue
 
-        valid_pose = (
-            kp.shape == (17, 3)
-            and np.isfinite(kp).all()
-            and np.mean(kp[:, 2] >= MIN_KP_CONF) >= MIN_VALID_RATIO
-        )
-
-        if not valid_pose:
-            clear_temporal_state(history, candidate_state)
-
-        else:
-            global_pose = pose_global_features(kp, width, height)
-
-            pose_buffer.append({
-                "frame": frame_no,
-                "global": global_pose,
-            })
-
-            history.append({
-                "hit": pose_hit_features(kp, box),
-                "global": global_pose,
-                "id": current_target_id,
-                "frame": frame_no,
-            })
-
-            hit_probability = None
-
-            if len(history) >= hit_window:
-                recent_hit = list(history)[-hit_window:]
-
-                contiguous = all(
-                    recent_hit[j]["frame"] + 1
-                    == recent_hit[j + 1]["frame"]
-                    for j in range(len(recent_hit) - 1)
+                selected = publish_selection_frame(
+                    sess,
+                    session_id,
+                    frame,
+                    detections,
+                    "TARGET LOST - SELECT A PLAYER OR SKIP",
                 )
 
-                same_target = all(
-                    x["id"] == current_target_id
-                    for x in recent_hit
-                )
+                if selected is None:
+                    cancelled = True
+                    break
 
-                if contiguous and same_target:
-                    model_input = torch.from_numpy(
-                        np.asarray(
-                            [x["hit"] for x in recent_hit],
-                            dtype=np.float32,
-                        )
-                    )[None].to(DEVICE)
+                if selected == -1:
+                    continue
 
-                    with torch.no_grad():
-                        hit_probability = float(
-                            torch.sigmoid(
-                                hit_model(model_input)
-                            ).item()
-                        )
+                current_target_id = selected
+                has_selected_once = True
 
-            if (
-                hit_probability is not None
-                and hit_probability >= hit_threshold
-                and frame_no - last_hit_frame >= MIN_HIT_GAP
-                and pending_hit is None
-            ):
-                if candidate_state["streak"] == 0:
-                    candidate_state["first_probability"] = hit_probability
+                with sess["lock"]:
+                    sess["skip_ignored_ids"] = set()
 
-                candidate_state["streak"] += 1
+                clear_temporal_state(history, candidate_state)
+                last_hit_frame = -10**9
 
-            else:
-                candidate_state["streak"] = 0
+                target_item = tracked.get(current_target_id)
 
-            if (
-                candidate_state["streak"] >= CONFIRM_FRAMES
-                and len(history) >= POSE_FRAMES
-                and pending_hit is None
-            ):
-                event_frame = frame_no - CONFIRM_FRAMES + 1
+                if target_item is None:
+                    current_target_id = None
+                    continue
 
-                pending_hit = {
-                    "frame": event_frame,
-                    "hit_probability": float(
-                        candidate_state.get(
-                            "first_probability",
-                            hit_probability,
-                        )
-                    ),
-                    "target_id": current_target_id,
-                }
+            kp, box = target_item
 
-                last_hit_frame = event_frame
-                candidate_state["streak"] = 0
-                history.clear()
-
-        if (
-            pending_hit is not None
-            and frame_no >= pending_hit["frame"] + 10
-        ):
-            first_frame = pending_hit["frame"] - 10
-            last_frame = pending_hit["frame"] + 10
-
-            frame_lookup = {
-                item["frame"]: item["global"]
-                for item in pose_buffer
-            }
-
-            expected_frames = list(
-                range(first_frame, last_frame + 1)
+            valid_pose = (
+                kp.shape == (17, 3)
+                and np.isfinite(kp).all()
+                and np.mean(kp[:, 2] >= MIN_KP_CONF) >= MIN_VALID_RATIO
             )
 
-            if all(f in frame_lookup for f in expected_frames):
-                pose_sequence = np.asarray(
-                    [frame_lookup[f] for f in expected_frames],
-                    dtype=np.float32,
-                )
-
-                predictions = classify(pose_sequence)
-                predicted_class = predictions[0]["class"]
-                predicted_conf = float(
-                    predictions[0]["confidence"]
-                )
-
-                score_result = score_against_golden_angles(
-                    pose_sequence,
-                    predicted_class,
-                    width,
-                    height,
-                )
-
-                hit_counter += 1
-
-                hit_event = {
-                    "hit_number": hit_counter,
-                    "frame": pending_hit["frame"],
-                    "timestamp_seconds": (
-                        round(pending_hit["frame"] / fps, 3)
-                        if fps > 0
-                        else None
-                    ),
-                    "target_id": pending_hit["target_id"],
-                    "hit_probability": pending_hit["hit_probability"],
-                    "stroke": predicted_class,
-                    "confidence": predicted_conf,
-                    "overall_score": score_result.get("overall_score"),
-                    "predictions": predictions,
-                    "score": score_result,
-                    "pose_window_frames": [
-                        first_frame,
-                        last_frame,
-                    ],
-                }
-
-                saved_json = save_hit_result(
-                    match_folder,
-                    hit_event,
-                )
-
-                hit_event["saved_result_json"] = saved_json
-
-                with state_lock:
-                    state["last_hit"] = hit_event
-                    state["event"] = (
-                        f"Hit detected: {predicted_class} "
-                        f"({predicted_conf * 100:.1f}%) | "
-                        f"Golden-angle score: "
-                        f"{score_result['overall_score']}"
-                    )
-
-                print(
-                    "[HIT]",
-                    json.dumps(
-                        hit_event,
-                        ensure_ascii=False,
-                    ),
-                )
+            if not valid_pose:
+                clear_temporal_state(history, candidate_state)
 
             else:
-                missing = [
-                    f for f in expected_frames
-                    if f not in frame_lookup
-                ]
+                global_pose = pose_global_features(kp, width, height)
 
-                print(
-                    f"[HIT WINDOW SKIPPED] "
-                    f"center={pending_hit['frame']}; "
-                    f"missing pose frames={missing[:10]}"
-                )
+                pose_buffer.append({
+                    "frame": frame_no,
+                    "global": global_pose,
+                })
 
-                with state_lock:
-                    state["event"] = (
-                        f"Hit at frame {pending_hit['frame']} detected, "
-                        "but pose window was incomplete; score not generated."
+                history.append({
+                    "hit": pose_hit_features(kp, box),
+                    "global": global_pose,
+                    "id": current_target_id,
+                    "frame": frame_no,
+                })
+
+                hit_probability = None
+
+                if len(history) >= hit_window:
+                    recent_hit = list(history)[-hit_window:]
+
+                    contiguous = all(
+                        recent_hit[j]["frame"] + 1
+                        == recent_hit[j + 1]["frame"]
+                        for j in range(len(recent_hit) - 1)
                     )
 
-            pending_hit = None
+                    same_target = all(
+                        x["id"] == current_target_id
+                        for x in recent_hit
+                    )
 
-        with state_lock:
-            state["phase"] = "processing"
-            state["selection_required"] = False
-            state["selection_reason"] = None
-            state["target_id"] = current_target_id
-            state["detections"] = detections
+                    if contiguous and same_target:
+                        with model_infer_lock, torch.no_grad():
+                            model_input = torch.from_numpy(
+                                np.asarray(
+                                    [x["hit"] for x in recent_hit],
+                                    dtype=np.float32,
+                                )
+                            )[None].to(DEVICE)
+                            hit_probability = float(
+                                torch.sigmoid(
+                                    hit_model(model_input)
+                                ).item()
+                            )
 
-    cap.release()
+                if (
+                    hit_probability is not None
+                    and hit_probability >= hit_threshold
+                    and frame_no - last_hit_frame >= MIN_HIT_GAP
+                    and pending_hit is None
+                ):
+                    if candidate_state["streak"] == 0:
+                        candidate_state["first_probability"] = hit_probability
+
+                    candidate_state["streak"] += 1
+
+                else:
+                    candidate_state["streak"] = 0
+
+                if (
+                    candidate_state["streak"] >= CONFIRM_FRAMES
+                    and len(history) >= POSE_FRAMES
+                    and pending_hit is None
+                ):
+                    event_frame = frame_no - CONFIRM_FRAMES + 1
+
+                    pending_hit = {
+                        "frame": event_frame,
+                        "hit_probability": float(
+                            candidate_state.get(
+                                "first_probability",
+                                hit_probability,
+                            )
+                        ),
+                        "target_id": current_target_id,
+                    }
+
+                    last_hit_frame = event_frame
+                    candidate_state["streak"] = 0
+                    history.clear()
+
+            if (
+                pending_hit is not None
+                and frame_no >= pending_hit["frame"] + 10
+            ):
+                first_frame = pending_hit["frame"] - 10
+                last_frame = pending_hit["frame"] + 10
+
+                frame_lookup = {
+                    item["frame"]: item["global"]
+                    for item in pose_buffer
+                }
+
+                expected_frames = list(
+                    range(first_frame, last_frame + 1)
+                )
+
+                if all(f in frame_lookup for f in expected_frames):
+                    pose_sequence = np.asarray(
+                        [frame_lookup[f] for f in expected_frames],
+                        dtype=np.float32,
+                    )
+
+                    predictions = classify(pose_sequence)
+                    predicted_class = predictions[0]["class"]
+                    predicted_conf = float(
+                        predictions[0]["confidence"]
+                    )
+
+                    score_result = score_against_golden_angles(
+                        pose_sequence,
+                        predicted_class,
+                        width,
+                        height,
+                    )
+
+                    hit_counter += 1
+
+                    hit_event = {
+                        "hit_number": hit_counter,
+                        "frame": pending_hit["frame"],
+                        "timestamp_seconds": (
+                            round(pending_hit["frame"] / fps, 3)
+                            if fps > 0
+                            else None
+                        ),
+                        "target_id": pending_hit["target_id"],
+                        "hit_probability": pending_hit["hit_probability"],
+                        "stroke": predicted_class,
+                        "confidence": predicted_conf,
+                        "overall_score": score_result.get("overall_score"),
+                        "predictions": predictions,
+                        "score": score_result,
+                        "pose_window_frames": [
+                            first_frame,
+                            last_frame,
+                        ],
+                    }
+
+                    saved_json = save_hit_result(
+                        match_folder,
+                        hit_event,
+                    )
+
+                    hit_event["saved_result_json"] = saved_json
+
+                    if video_db_id is not None and owner_id:
+                        try:
+                            hit_db_id = db.insert_hit(
+                                video_id=video_db_id,
+                                owner_id=owner_id,
+                                hit_number=hit_counter,
+                                frame=pending_hit["frame"],
+                                timestamp_seconds=hit_event["timestamp_seconds"],
+                                stroke=predicted_class,
+                                confidence=predicted_conf,
+                                overall_score=score_result.get("overall_score"),
+                                phase_scores=score_result.get("phase_scores"),
+                                angles_by_phase=score_result.get("angles_by_phase"),
+                                joint_details=score_result.get("joint_details"),
+                                advice="",
+                            )
+                            hit_event["hit_id"] = hit_db_id
+                        except Exception as db_exc:
+                            print(f"[DB HIT SAVE ERROR] {db_exc}")
+
+                    with sess["lock"]:
+                        if sess["session_id"] == session_id:
+                            sess["last_hit"] = hit_event
+                            sess["event"] = (
+                                f"Hit detected: {predicted_class} "
+                                f"({predicted_conf * 100:.1f}%) | "
+                                f"Golden-angle score: "
+                                f"{score_result['overall_score']}"
+                            )
+
+                    print(
+                        "[HIT]",
+                        json.dumps(
+                            hit_event,
+                            ensure_ascii=False,
+                        ),
+                    )
+
+                else:
+                    missing = [
+                        f for f in expected_frames
+                        if f not in frame_lookup
+                    ]
+
+                    print(
+                        f"[HIT WINDOW SKIPPED] "
+                        f"center={pending_hit['frame']}; "
+                        f"missing pose frames={missing[:10]}"
+                    )
+
+                    with sess["lock"]:
+                        if sess["session_id"] == session_id:
+                            sess["event"] = (
+                                f"Hit at frame {pending_hit['frame']} detected, "
+                                "but pose window was incomplete; score not generated."
+                            )
+
+                pending_hit = None
+
+            with sess["lock"]:
+                if sess["session_id"] == session_id and sess["phase"] != "stopping":
+                    sess["phase"] = "processing"
+                    sess["selection_required"] = False
+                    sess["selection_reason"] = None
+                    sess["target_id"] = current_target_id
+                    sess["detections"] = detections
+    finally:
+        cap.release()
 
     match_summary = {
         "session_id": session_id,
@@ -1689,6 +2074,7 @@ def process_video(video_path: Path, session_id: str):
         "total_detected_hits": hit_counter,
         "result_folder": str(match_folder),
         "completed_at": datetime.now().isoformat(timespec="seconds"),
+        "cancelled": cancelled,
         "class_folders": CLASS_NAMES,
     }
 
@@ -1701,34 +2087,82 @@ def process_video(video_path: Path, session_id: str):
         encoding="utf-8",
     )
 
-    with state_lock:
+    if video_db_id is not None:
+        if cancelled:
+            summary_note = (
+                f"Đã dừng sớm ở khung hình {frame_no}/{total_frames} "
+                f"(ghi nhận {hit_counter} cú đánh)."
+            )
+        else:
+            summary_note = (
+                f"AI nhận diện {hit_counter} cú đánh qua {frame_no} khung hình."
+                if hit_counter > 0
+                else f"Đã xử lý xong {frame_no} khung hình, chưa ghi nhận cú đánh rõ ràng."
+            )
+        try:
+            db.update_video_analysis_status(
+                Path(video_path).name,
+                status="completed",
+                result_folder=match_folder.name,
+                processed_frames=frame_no,
+                total_frames=total_frames,
+                note=summary_note,
+            )
+        except Exception as db_exc:
+            print(f"[DB VIDEO UPDATE ERROR] {db_exc}")
+
+    with sess["lock"]:
         if (
-            state["session_id"] == session_id
-            and state["phase"] != "stopping"
+            sess["session_id"] == session_id
+            and sess["phase"] != "stopping"
+            and not cancelled
         ):
-            state["phase"] = "completed"
-            state["selection_required"] = False
-            state["skip_frames"] = 0
-            state["skip_ignored_ids"] = set()
-            state["event"] = "Video analysis completed."
-            state["progress"] = 100.0
-            state["target_id"] = current_target_id
+            sess["phase"] = "completed"
+            sess["selection_required"] = False
+            sess["skip_frames"] = 0
+            sess["skip_ignored_ids"] = set()
+            sess["event"] = "Video analysis completed."
+            sess["progress"] = 100.0
+            sess["target_id"] = current_target_id
 
 
-def processing_entry(video_path: Path, session_id: str):
+def processing_entry(
+    sess: dict,
+    video_path: Path,
+    session_id: str,
+    owner_id: str | None = None,
+    video_db_id: int | None = None,
+):
     try:
-        process_video(video_path, session_id)
+        process_video(
+            sess,
+            video_path,
+            session_id,
+            owner_id=owner_id,
+            video_db_id=video_db_id,
+        )
 
     except Exception as exc:
         print("PROCESSING ERROR:", repr(exc))
 
-        with state_lock:
-            state["phase"] = "error"
-            state["error"] = str(exc)
-            state["event"] = f"Processing error: {exc}"
-            state["selection_required"] = False
-            state["skip_frames"] = 0
-            state["skip_ignored_ids"] = set()
+        if video_db_id is not None:
+            try:
+                db.update_video_analysis_status(
+                    Path(video_path).name,
+                    status="error",
+                    note=f"Lỗi phân tích AI: {exc}",
+                )
+            except Exception:
+                pass
+
+        with sess["lock"]:
+            if sess["session_id"] == session_id:
+                sess["phase"] = "error"
+                sess["error"] = str(exc)
+                sess["event"] = f"Processing error: {exc}"
+                sess["selection_required"] = False
+                sess["skip_frames"] = 0
+                sess["skip_ignored_ids"] = set()
 
 
 @app.get("/")
@@ -1748,34 +2182,189 @@ def home():
     )
 
 
-@app.get("/api/status")
-def get_status():
-    with state_lock:
-        pi_online = (
-            time.time() - state["pi_last_seen"]
-        ) < 5.0
+# ============================================================
+# Auth, Profile & Guest Lifecycle Endpoints (SQLite)
+# ============================================================
 
+@app.post("/api/auth/register")
+def auth_register(req: RegisterRequest):
+    email = req.email.strip().lower()
+    name = req.name.strip()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Email không hợp lệ.")
+    if not name:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập họ và tên.")
+    if len(req.password) < 6:
+        raise HTTPException(status_code=400, detail="Mật khẩu phải có ít nhất 6 ký tự.")
+
+    try:
+        user = db.create_user(
+            email=email,
+            password=req.password,
+            name=name,
+            height=float(req.height),
+            weight=float(req.weight),
+            hand=req.hand,
+            level=req.level,
+        )
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="Email này đã được đăng ký. Vui lòng đăng nhập.",
+        )
+
+    token = db.create_session(user["id"])
+    resp = JSONResponse({"ok": True, "token": token, "user": user})
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.post("/api/auth/login")
+def auth_login(req: LoginRequest):
+    user = db.authenticate_user(req.email, req.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Sai email hoặc mật khẩu.")
+    token = db.create_session(user["id"])
+    resp = JSONResponse({"ok": True, "token": token, "user": user})
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.post("/api/auth/demo")
+def auth_demo():
+    user = db.ensure_demo_user()
+    token = db.create_session(user["id"])
+    resp = JSONResponse({"ok": True, "token": token, "user": user})
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    user = _get_authenticated_user(request)
+    if user is not None:
+        with sessions_registry_lock:
+            sess = owner_sessions.get(user["owner_id"])
+        if sess is not None:
+            _cancel_owner_session(sess, reset_to_idle=True, join_timeout=1.5)
+    token = _get_auth_token(request)
+    if token:
+        db.delete_session(token)
+    resp = JSONResponse({"ok": True})
+    _clear_session_cookie(resp)
+    return resp
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    user = _get_authenticated_user(request)
+    return {"authenticated": user is not None, "user": user}
+
+
+@app.put("/api/profile")
+def update_profile(req: ProfileUpdateRequest, request: Request):
+    user = _get_authenticated_user(request)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Bạn cần đăng nhập để lưu hồ sơ.")
+    updated = db.update_user_profile(
+        user["id"],
+        name=req.name,
+        height=float(req.height),
+        weight=float(req.weight),
+        hand=req.hand,
+        level=req.level,
+        goal=req.goal,
+    )
+    return {"ok": True, "user": updated}
+
+
+@app.post("/api/guest/ping")
+def guest_ping(guest_id: str = ""):
+    _ensure_guest_cleanup_worker()
+    gid = _sanitize_guest_id(guest_id)
+    if not gid:
+        return {"ok": False}
+    with guest_lock:
+        guest_registry[gid] = {"last_seen": time.time(), "leaving_at": None}
+    return {"ok": True}
+
+
+@app.post("/api/guest/leaving")
+def guest_leaving(guest_id: str = ""):
+    _ensure_guest_cleanup_worker()
+    gid = _sanitize_guest_id(guest_id)
+    if not gid:
+        return {"ok": False}
+    now = time.time()
+    with guest_lock:
+        entry = guest_registry.get(gid) or {"last_seen": now, "leaving_at": now}
+        entry["leaving_at"] = now
+        guest_registry[gid] = entry
+    return {"ok": True}
+
+
+@app.post("/api/guest/cleanup")
+def guest_cleanup(guest_id: str = ""):
+    gid = _sanitize_guest_id(guest_id)
+    if not gid:
+        return {"ok": True, "deleted": 0}
+    with guest_lock:
+        guest_registry.pop(gid, None)
+    deleted = _cleanup_guest_data(gid)
+    return {"ok": True, "deleted": deleted}
+
+
+@app.get("/api/status")
+def get_status(request: Request):
+    owner_id, _ = _resolve_owner_optional(request)
+    with pi_lock:
+        pi_online = (time.time() - pi_state["pi_last_seen"]) < PI_ONLINE_TIMEOUT_SEC
+        preview_available = pi_state["preview_jpeg"] is not None
+
+    if not owner_id:
         return {
-            "phase": state["phase"],
-            "event": state["event"],
-            "session_id": state["session_id"],
+            "phase": "idle",
+            "event": "Sẵn sàng ghi hình hoặc tải video mới.",
+            "session_id": None,
             "pi_connected": pi_online,
-            "preview_available": state["preview_jpeg"] is not None,
-            "video_name": state["video_name"],
-            "video_fps": state["video_fps"],
-            "video_frames": state["video_frames"],
-            "processed_frames": state["processed_frames"],
-            "progress": state["progress"],
-            "target_id": state["target_id"],
-            "selection_required": state["selection_required"],
-            "selection_reason": state["selection_reason"],
-            "detections": state["detections"],
-            "last_hit": state["last_hit"],
-            "error": state["error"],
+            "preview_available": preview_available,
+            "video_name": None,
+            "video_fps": 0.0,
+            "video_frames": 0,
+            "processed_frames": 0,
+            "progress": 0.0,
+            "target_id": None,
+            "selection_required": False,
+            "selection_reason": None,
+            "detections": [],
+            "last_hit": None,
+            "error": None,
             "golden_reference_loaded": GOLDEN_REFERENCE_LOADED,
-            "skip_ignored_ids": sorted(
-                state["skip_ignored_ids"]
-            ),
+            "skip_ignored_ids": [],
+        }
+
+    sess = _get_owner_session(owner_id)
+    _check_and_recover_pi_timeouts(sess)
+    with sess["lock"]:
+        return {
+            "phase": sess["phase"],
+            "event": sess["event"],
+            "session_id": sess["session_id"],
+            "pi_connected": pi_online,
+            "preview_available": preview_available,
+            "video_name": sess["video_name"],
+            "video_fps": sess["video_fps"],
+            "video_frames": sess["video_frames"],
+            "processed_frames": sess["processed_frames"],
+            "progress": sess["progress"],
+            "target_id": sess["target_id"],
+            "selection_required": sess["selection_required"],
+            "selection_reason": sess["selection_reason"],
+            "detections": sess["detections"],
+            "last_hit": sess["last_hit"],
+            "error": sess["error"],
+            "golden_reference_loaded": GOLDEN_REFERENCE_LOADED,
+            "skip_ignored_ids": sorted(sess["skip_ignored_ids"]),
         }
 
 
@@ -1796,9 +2385,9 @@ async def receive_pi_preview(file: UploadFile = File(...)):
                 detail="Preview is not a valid JPEG image.",
             )
 
-        with state_lock:
-            state["preview_jpeg"] = image_data
-            state["pi_last_seen"] = time.time()
+        with pi_lock:
+            pi_state["preview_jpeg"] = image_data
+            pi_state["pi_last_seen"] = time.time()
 
         return {
             "ok": True,
@@ -1811,8 +2400,8 @@ async def receive_pi_preview(file: UploadFile = File(...)):
 
 @app.get("/api/pi/preview.jpg")
 def get_pi_preview():
-    with state_lock:
-        image_data = state.get("preview_jpeg")
+    with pi_lock:
+        image_data = pi_state.get("preview_jpeg")
 
     if image_data is None:
         return Response(status_code=204)
@@ -1829,45 +2418,71 @@ def get_pi_preview():
 
 @app.get("/api/pi/command")
 def pi_command():
-    with state_lock:
-        state["pi_last_seen"] = time.time()
+    rec_owner = None
+    rec_sid = None
+    rec_req = False
+    with pi_lock:
+        pi_state["pi_last_seen"] = time.time()
+        rec_req = bool(pi_state["recording_requested"])
+        rec_sid = pi_state["session_id"]
+        rec_owner = pi_state["owner_id"]
 
-        if (
-            state["recording_requested"]
-            and state["phase"] == "recording_starting"
-        ):
-            state["phase"] = "recording"
-            state["event"] = (
-                "Raspberry Pi is recording the complete video locally."
-            )
+    if rec_req and rec_owner:
+        sess = _get_owner_session(rec_owner)
+        with sess["lock"]:
+            if sess["session_id"] == rec_sid and sess["phase"] == "recording_starting":
+                sess["phase"] = "recording"
+                sess["phase_started_at"] = time.time()
+                sess["event"] = "Raspberry Pi is recording the complete video locally."
 
-        return {
-            "record": state["recording_requested"],
-            "session_id": state["session_id"],
-        }
+    return {
+        "record": rec_req,
+        "session_id": rec_sid,
+    }
 
 
 @app.post("/api/start")
-def start_recording():
-    with state_lock:
-        if state["phase"] in {
-            "recording_starting",
-            "recording",
-            "waiting_upload",
-            "uploading",
-            "processing",
-            "waiting_selection",
-        }:
+def start_recording(request: Request):
+    owner_id, _ = _resolve_owner_required(request)
+    sess = _get_owner_session(owner_id)
+
+    now = time.time()
+    with pi_lock:
+        pi_online = (now - float(pi_state["pi_last_seen"] or 0.0)) < PI_ONLINE_TIMEOUT_SEC
+        if not pi_online:
+            # Giải phóng trạng thái Pi cũ nếu Pi đã mất kết nối.
+            pi_state["recording_requested"] = False
+            pi_state["session_id"] = None
+            pi_state["owner_id"] = None
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Không thể kết nối với Raspberry Pi (đang OFFLINE). "
+                    "Hãy chạy pi_camera.py trên Raspberry Pi trước, hoặc vào trang Hồ sơ để tải video từ máy tính."
+                ),
+            )
+        if pi_state["recording_requested"] and pi_state["owner_id"] not in (None, owner_id):
             raise HTTPException(
                 status_code=409,
-                detail="A session is already running.",
+                detail="Camera Raspberry Pi đang được sử dụng bởi một tài khoản khác.",
             )
 
-        state.update({
+    _cancel_owner_session(sess, reset_to_idle=False)
+    sid = uuid.uuid4().hex
+
+    with pi_lock:
+        pi_state["recording_requested"] = True
+        pi_state["session_id"] = sid
+        pi_state["owner_id"] = owner_id
+        pi_state["preview_jpeg"] = None
+
+    with sess["lock"]:
+        sess.update({
             "phase": "recording_starting",
+            "phase_started_at": time.time(),
             "event": "Waiting for Raspberry Pi to start recording...",
-            "session_id": uuid.uuid4().hex,
-            "recording_requested": True,
+            "session_id": sid,
+            "video_db_id": None,
             "video_name": None,
             "video_path": None,
             "video_fps": 0.0,
@@ -1879,14 +2494,12 @@ def start_recording():
             "selection_reason": None,
             "detections": [],
             "jpeg": None,
-            "preview_jpeg": None,
             "last_hit": None,
             "error": None,
             "skip_frames": 0,
             "skip_ignored_ids": set(),
+            "worker_thread": None,
         })
-
-        sid = state["session_id"]
 
     return {
         "ok": True,
@@ -1896,20 +2509,44 @@ def start_recording():
 
 
 @app.post("/api/stop")
-def stop_recording():
-    with state_lock:
-        if state["phase"] not in {
-            "recording_starting",
-            "recording",
-        }:
+def stop_recording(request: Request):
+    owner_id, _ = _resolve_owner_required(request)
+    sess = _get_owner_session(owner_id)
+
+    now = time.time()
+    with pi_lock:
+        if pi_state["owner_id"] and pi_state["owner_id"] != owner_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Bạn không có quyền dừng phiên ghi hình của người dùng khác.",
+            )
+        pi_online_recently = (now - float(pi_state["pi_last_seen"] or 0.0)) < PI_RECORDING_DISCONNECT_SEC
+        if not pi_online_recently:
+            pi_state["recording_requested"] = False
+            pi_state["session_id"] = None
+            pi_state["owner_id"] = None
+            msg = "Raspberry Pi đã mất kết nối nên không có video để tải lên. Đã tự động hủy phiên."
+            with sess["lock"]:
+                sess.update({
+                    "phase": "error",
+                    "phase_started_at": now,
+                    "error": msg,
+                    "event": msg,
+                    "session_id": None,
+                })
+            return {"ok": False, "message": msg}
+
+        if not pi_state["recording_requested"]:
             raise HTTPException(
                 status_code=409,
                 detail="There is no active recording to stop.",
             )
+        pi_state["recording_requested"] = False
 
-        state["recording_requested"] = False
-        state["phase"] = "waiting_upload"
-        state["event"] = (
+    with sess["lock"]:
+        sess["phase"] = "waiting_upload"
+        sess["phase_started_at"] = now
+        sess["event"] = (
             "Stop requested. Waiting for Raspberry Pi "
             "to close and upload the video..."
         )
@@ -1924,26 +2561,10 @@ def stop_recording():
 
 
 @app.post("/api/reset")
-def reset_session():
-    with selection_condition:
-        state.update({
-            "phase": "idle",
-            "event": "Session reset. Ready for new recording or web upload.",
-            "session_id": None,
-            "recording_requested": False,
-            "target_id": None,
-            "selection_required": False,
-            "selection_reason": None,
-            "detections": [],
-            "jpeg": None,
-            "preview_jpeg": None,
-            "error": None,
-            "skip_frames": 0,
-            "skip_ignored_ids": set(),
-        })
-
-        selection_condition.notify_all()
-
+def reset_session(request: Request):
+    owner_id, _ = _resolve_owner_required(request)
+    sess = _get_owner_session(owner_id)
+    _cancel_owner_session(sess, reset_to_idle=True, join_timeout=2.0)
     return {"ok": True}
 
 
@@ -1952,30 +2573,31 @@ async def upload_video(
     session_id: str = Form(...),
     file: UploadFile = File(...),
 ):
-    with state_lock:
-        if session_id != state["session_id"]:
+    with pi_lock:
+        if session_id != pi_state["session_id"]:
             raise HTTPException(
                 status_code=409,
                 detail="Upload session does not match current session.",
             )
-
-        if state["recording_requested"]:
+        if pi_state["recording_requested"]:
             raise HTTPException(
                 status_code=409,
                 detail="Stop recording before uploading.",
             )
+        owner_id = pi_state["owner_id"]
 
-        if state["phase"] not in {
-            "waiting_upload",
-            "uploading",
-        }:
+    if not owner_id:
+        raise HTTPException(status_code=409, detail="Missing recording owner.")
+
+    sess = _get_owner_session(owner_id)
+    with sess["lock"]:
+        if sess["phase"] not in {"waiting_upload", "uploading"}:
             raise HTTPException(
                 status_code=409,
-                detail=f"Cannot upload while phase={state['phase']}",
+                detail=f"Cannot upload while phase={sess['phase']}",
             )
-
-        state["phase"] = "uploading"
-        state["event"] = "Receiving video from Raspberry Pi..."
+        sess["phase"] = "uploading"
+        sess["event"] = "Receiving video from Raspberry Pi..."
 
     safe_name = Path(
         file.filename or "recording.mp4"
@@ -2000,26 +2622,39 @@ async def upload_video(
     finally:
         await file.close()
 
-    with state_lock:
-        state["video_name"] = destination.name
-        state["video_path"] = str(destination)
-        state["phase"] = "processing"
-        state["skip_frames"] = 0
-        state["skip_ignored_ids"] = set()
-        state["event"] = (
-            "Video uploaded. Preparing AI analysis..."
-        )
-        sid = state["session_id"]
+    with pi_lock:
+        if pi_state["session_id"] == session_id:
+            pi_state["session_id"] = None
+            pi_state["owner_id"] = None
 
-    global processing_thread
+    size_mb = round(destination.stat().st_size / (1024 * 1024), 2)
+    video_db_id = db.upsert_video(
+        owner_id=owner_id,
+        filename=destination.name,
+        title=Path(safe_name).stem,
+        source="pi",
+        status="processing",
+        size_mb=size_mb,
+        note="Đang chờ AI phân tích đường cầu và dáng đánh...",
+    )
 
-    processing_thread = threading.Thread(
+    worker = threading.Thread(
         target=processing_entry,
-        args=(destination, sid),
+        args=(sess, destination, session_id, owner_id, video_db_id),
         daemon=True,
     )
 
-    processing_thread.start()
+    with sess["lock"]:
+        sess["video_name"] = destination.name
+        sess["video_path"] = str(destination)
+        sess["video_db_id"] = video_db_id
+        sess["phase"] = "processing"
+        sess["skip_frames"] = 0
+        sess["skip_ignored_ids"] = set()
+        sess["event"] = "Video uploaded. Preparing AI analysis..."
+        sess["worker_thread"] = worker
+
+    worker.start()
 
     return {
         "ok": True,
@@ -2030,34 +2665,38 @@ async def upload_video(
 
 @app.post("/api/upload-video")
 async def upload_web_video(
+    request: Request,
     file: UploadFile = File(...),
     title: str = Form(""),
+    guest_id: str = Form(""),
+    owner: str = Form(""),
 ):
-    with state_lock:
-        if state["phase"] in {
-            "recording_starting",
-            "recording",
-            "uploading",
-            "processing",
-            "waiting_selection",
-        }:
+    fallback_guest = guest_id or (owner if owner.startswith("guest:") else "")
+    owner_id, _ = _resolve_owner_required(request, explicit_guest_id=fallback_guest)
+    sess = _get_owner_session(owner_id)
+    _check_and_recover_pi_timeouts(sess)
+
+    with pi_lock:
+        pi_online = (time.time() - float(pi_state["pi_last_seen"] or 0.0)) < PI_RECORDING_DISCONNECT_SEC
+
+    with sess["lock"]:
+        if pi_online and sess["phase"] in {"recording_starting", "recording", "waiting_upload"}:
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    "A session is already running "
-                    f"(phase={state['phase']})."
-                ),
+                detail="Tài khoản của bạn đang ghi hình trên Raspberry Pi. Hãy nhấn STOP hoặc HỦY PHIÊN trước.",
             )
 
-        sid = uuid.uuid4().hex
-        state["phase"] = "uploading"
-        state["session_id"] = sid
-        state["recording_requested"] = False
-        state["skip_frames"] = 0
-        state["skip_ignored_ids"] = set()
-        state["event"] = (
-            "Receiving uploaded video from web browser..."
-        )
+    # Nếu cùng tài khoản này đang có phiên phân tích/chọn người chơi cũ chưa xong, tự động dừng phiên cũ.
+    _cancel_owner_session(sess, reset_to_idle=False, join_timeout=2.0)
+
+    sid = uuid.uuid4().hex
+    with sess["lock"]:
+        sess["phase"] = "uploading"
+        sess["session_id"] = sid
+        sess["video_db_id"] = None
+        sess["skip_frames"] = 0
+        sess["skip_ignored_ids"] = set()
+        sess["event"] = "Receiving uploaded video from web browser..."
 
     safe_base = (
         re.sub(r"[^a-zA-Z0-9_-]+", "_", title.strip())[:40]
@@ -2070,7 +2709,7 @@ async def upload_web_video(
         or ".mp4"
     )
 
-    filename = f"{safe_base}_{stamp}{suffix}"
+    filename = f"{safe_base}_{stamp}_{sid[:6]}{suffix}"
     save_path = UPLOAD_DIR / filename
 
     try:
@@ -2086,21 +2725,40 @@ async def upload_web_video(
     except Exception:
         save_path.unlink(missing_ok=True)
 
-        with state_lock:
-            state["phase"] = "idle"
-            state["event"] = "Web upload failed."
+        with sess["lock"]:
+            sess["phase"] = "idle"
+            sess["session_id"] = None
+            sess["event"] = "Web upload failed."
 
         raise
 
     finally:
         await file.close()
 
-    with state_lock:
-        state.update({
+    size_mb = round(save_path.stat().st_size / (1024 * 1024), 2)
+    display_title = title.strip() or Path(file.filename or filename).stem
+    video_db_id = db.upsert_video(
+        owner_id=owner_id,
+        filename=filename,
+        title=display_title,
+        source="web",
+        status="processing",
+        size_mb=size_mb,
+        note="Đang chờ AI phân tích đường cầu và dáng đánh...",
+    )
+
+    worker = threading.Thread(
+        target=processing_entry,
+        args=(sess, save_path, sid, owner_id, video_db_id),
+        daemon=True,
+    )
+
+    with sess["lock"]:
+        sess.update({
             "phase": "processing",
             "event": "Video uploaded from web. Starting AI analysis...",
             "session_id": sid,
-            "recording_requested": False,
+            "video_db_id": video_db_id,
             "video_name": filename,
             "video_path": str(save_path),
             "video_fps": 0.0,
@@ -2116,33 +2774,30 @@ async def upload_web_video(
             "error": None,
             "skip_frames": 0,
             "skip_ignored_ids": set(),
+            "worker_thread": worker,
         })
 
-    global processing_thread
-
-    processing_thread = threading.Thread(
-        target=processing_entry,
-        args=(save_path, sid),
-        daemon=True,
-    )
-
-    processing_thread.start()
+    worker.start()
 
     return {
         "ok": True,
         "session_id": sid,
+        "video_id": video_db_id,
         "filename": filename,
-        "url": f"/uploaded_videos/{filename}",
+        "url": _video_stream_url(filename, owner_id),
         "message": "Video uploaded. AI analysis started.",
     }
 
 
 @app.post("/api/target/{track_id}")
-def select_target(track_id: int):
-    with selection_condition:
+def select_target(track_id: int, request: Request):
+    owner_id, _ = _resolve_owner_required(request)
+    sess = _get_owner_session(owner_id)
+
+    with sess["condition"]:
         if (
-            state["phase"] != "waiting_selection"
-            or not state["selection_required"]
+            sess["phase"] != "waiting_selection"
+            or not sess["selection_required"]
         ):
             raise HTTPException(
                 status_code=409,
@@ -2151,7 +2806,7 @@ def select_target(track_id: int):
 
         visible_ids = {
             int(x["track_id"])
-            for x in state["detections"]
+            for x in sess["detections"]
         }
 
         if track_id not in visible_ids:
@@ -2160,18 +2815,18 @@ def select_target(track_id: int):
                 detail="Selected player is not visible in the paused frame.",
             )
 
-        state["target_id"] = track_id
-        state["selection_required"] = False
-        state["selection_reason"] = None
-        state["skip_frames"] = 0
-        state["skip_ignored_ids"] = set()
-        state["phase"] = "processing"
-        state["event"] = (
+        sess["target_id"] = track_id
+        sess["selection_required"] = False
+        sess["selection_reason"] = None
+        sess["skip_frames"] = 0
+        sess["skip_ignored_ids"] = set()
+        sess["phase"] = "processing"
+        sess["event"] = (
             f"Target ID {track_id} selected. "
             "Resuming video analysis..."
         )
 
-        selection_condition.notify_all()
+        sess["condition"].notify_all()
 
     return {
         "ok": True,
@@ -2181,11 +2836,15 @@ def select_target(track_id: int):
 
 @app.post("/api/skip-frame")
 def skip_paused_frame(
+    request: Request,
     count: int = 1,
     mode: str = "id_change",
 ):
-    with selection_condition:
-        if state["phase"] != "waiting_selection":
+    owner_id, _ = _resolve_owner_required(request)
+    sess = _get_owner_session(owner_id)
+
+    with sess["condition"]:
+        if sess["phase"] != "waiting_selection":
             raise HTTPException(
                 status_code=409,
                 detail="Server is not paused for selection.",
@@ -2194,18 +2853,18 @@ def skip_paused_frame(
         if mode == "id_change" and int(count) <= 1:
             visible_ids = {
                 int(x["track_id"])
-                for x in state["detections"]
+                for x in sess["detections"]
             }
 
-            state["skip_ignored_ids"] = (
-                set(state.get("skip_ignored_ids", set()))
+            sess["skip_ignored_ids"] = (
+                set(sess.get("skip_ignored_ids", set()))
                 | visible_ids
             )
 
-            state["skip_frames"] = 0
-            ignored_list = sorted(state["skip_ignored_ids"])
+            sess["skip_frames"] = 0
+            ignored_list = sorted(sess["skip_ignored_ids"])
 
-            state["event"] = (
+            sess["event"] = (
                 f"Skipping frames while only IDs {ignored_list} "
                 "are visible (waiting for ID change)..."
             )
@@ -2216,19 +2875,19 @@ def skip_paused_frame(
                 min(int(count), 300),
             )
 
-            state["skip_ignored_ids"] = set()
-            state["skip_frames"] = skip_count - 1
-            state["event"] = (
+            sess["skip_ignored_ids"] = set()
+            sess["skip_frames"] = skip_count - 1
+            sess["event"] = (
                 f"Skipping {skip_count} frame(s)..."
             )
 
-        state["phase"] = "processing"
-        state["selection_required"] = False
-        state["target_id"] = None
+        sess["phase"] = "processing"
+        sess["selection_required"] = False
+        sess["target_id"] = None
 
-        selection_condition.notify_all()
+        sess["condition"].notify_all()
 
-        ignored_list = sorted(state["skip_ignored_ids"])
+        ignored_list = sorted(sess["skip_ignored_ids"])
 
     return {
         "ok": True,
@@ -2237,11 +2896,15 @@ def skip_paused_frame(
 
 
 @app.get("/api/selection-frame.jpg")
-def selection_frame():
-    with state_lock:
+def selection_frame(request: Request):
+    owner_id, _ = _resolve_owner_optional(request)
+    if not owner_id:
+        return Response(status_code=204)
+    sess = _get_owner_session(owner_id)
+    with sess["lock"]:
         data = (
-            state["jpeg"]
-            if state["selection_required"]
+            sess["jpeg"]
+            if sess["selection_required"]
             else None
         )
 
@@ -2255,70 +2918,98 @@ def selection_frame():
     )
 
 
+@app.get("/api/hits")
+def list_user_hits(request: Request):
+    owner_id, _ = _resolve_owner_optional(request)
+    if not owner_id:
+        return {"hits": []}
+    return {"hits": db.list_hits_for_owner(owner_id)}
+
+
 @app.get("/api/videos")
-def list_uploaded_videos():
+def list_uploaded_videos(request: Request):
+    owner_id, _ = _resolve_owner_optional(request)
+    if not owner_id:
+        return {"videos": []}
+
+    rows = db.list_videos_for_owner(owner_id)
     items = []
-
-    video_files = sorted(
-        [
-            p for p in UPLOAD_DIR.iterdir()
-            if p.is_file()
-            and p.suffix.lower() in {
-                ".mp4",
-                ".mov",
-                ".avi",
-                ".mkv",
-            }
-        ],
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-
-    for f in video_files:
-        stat = f.stat()
-
+    for row in rows:
+        fname = row["filename"]
         items.append({
-            "filename": f.name,
-            "size_mb": round(
-                stat.st_size / (1024 * 1024),
-                2,
-            ),
-            "modified": datetime.fromtimestamp(
-                stat.st_mtime
-            ).strftime("%d/%m/%Y %H:%M"),
-            "url": f"/uploaded_videos/{f.name}",
+            "id": row["id"],
+            "title": row["title"],
+            "filename": fname,
+            "source": row["source"],
+            "status": row["status"],
+            "size_mb": row["size_mb"],
+            "modified": row["modified"],
+            "hit_count": row["hit_count"],
+            "main_stroke": row["main_stroke"],
+            "avg_overall_score": row["avg_overall_score"],
+            "note": row["note"],
+            "url": _video_stream_url(fname, owner_id),
         })
 
     return {"videos": items}
 
 
+@app.get("/api/videos/{filename}/stream")
+def stream_video(filename: str, request: Request):
+    owner_id, _ = _resolve_owner_required(request)
+    safe_name = Path(filename).name
+    video_record = db.get_video_by_filename(safe_name)
+    if video_record is None or video_record["owner_id"] != owner_id:
+        raise HTTPException(
+            status_code=404,
+            detail="Không tìm thấy video hoặc bạn không có quyền truy cập.",
+        )
+
+    video_path = UPLOAD_DIR / safe_name
+    if not video_path.exists() or not video_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Tệp video không còn tồn tại trên máy chủ.",
+        )
+
+    return FileResponse(path=str(video_path), media_type="video/mp4")
+
+
 @app.get("/api/videos/{filename}/details")
-def get_video_details(filename: str):
-    return read_video_analysis_details(filename)
+def get_video_details(filename: str, request: Request):
+    owner_id, _ = _resolve_owner_required(request)
+    safe_name = Path(filename).name
+    details = db.get_video_details_from_db(safe_name, owner_id)
+    if details is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Không tìm thấy dữ liệu phân tích cho video thuộc tài khoản này.",
+        )
+    return details
 
 
 @app.delete("/api/videos/{filename}")
-def delete_video_and_data(filename: str):
+def delete_video_and_data(filename: str, request: Request):
+    owner_id, _ = _resolve_owner_required(request)
     safe_name = Path(filename).name
 
-    with state_lock:
-        active_phases = {
-            "uploading",
-            "processing",
-            "waiting_selection",
-        }
+    video_record = db.get_video_by_filename(safe_name)
+    if video_record is None or video_record["owner_id"] != owner_id:
+        raise HTTPException(
+            status_code=404,
+            detail="Không tìm thấy video thuộc tài khoản của bạn.",
+        )
 
-        if (
-            state["video_name"] == safe_name
-            and state["phase"] in active_phases
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "Video này đang được AI phân tích. "
-                    "Hãy chờ hoàn tất hoặc reset trước khi gỡ."
-                ),
-            )
+    sess = _get_owner_session(owner_id)
+    with sess["lock"]:
+        is_current_active = (
+            sess["video_name"] == safe_name
+            and sess["phase"] in {"uploading", "processing", "waiting_selection"}
+        )
+    if is_current_active:
+        _cancel_owner_session(sess, reset_to_idle=True, join_timeout=3.0)
+
+    db.delete_video_record(safe_name, owner_id)
 
     deleted_video = False
     video_path = UPLOAD_DIR / safe_name
@@ -2342,12 +3033,6 @@ def delete_video_and_data(filename: str):
 
 
 app.mount(
-    "/uploaded_videos",
-    StaticFiles(directory=UPLOAD_DIR),
-    name="uploaded_videos",
-)
-
-app.mount(
     "/",
     StaticFiles(directory=WEB_DIR, html=True),
     name="web",
@@ -2359,6 +3044,8 @@ if __name__ == "__main__":
         print(f"[GEMINI] API key loaded. Model: {GEMINI_MODEL}")
     else:
         print("[GEMINI WARNING] GEMINI_API_KEY is missing. Coach advice will use rule-based fallback. Add it to .env.")
+    db.init_db()
+    _ensure_guest_cleanup_worker()
     load_models()
     load_golden_reference(required_strict=False)
 

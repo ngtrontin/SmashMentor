@@ -30,6 +30,7 @@
       <div class="action-group">
         <button id="startBtn" class="start" onclick="startSession()">START RECORDING</button>
         <button id="stopBtn" class="stop" onclick="stopSession()" disabled>STOP &amp; UPLOAD</button>
+        <button id="resetBtn" class="btn-secondary hidden" onclick="resetSession()">HỦY PHIÊN</button>
       </div>
     </div>
 
@@ -46,8 +47,7 @@
           <div id="idleText" class="muted">Press START RECORDING to begin.</div>
         </div>
         <div id="skipControls" class="action-group hidden" style="margin-top: 12px;">
-          <button id="skipBtn" class="secondary" onclick="skipFrame(1)">BỎ QUA KHUNG NÀY (+1)</button>
-          <button id="skip10Btn" class="btn-accent" onclick="skipFrame(10)">BỎ QUA NHANH (+10 KHUNG)</button>
+          <button id="skipBtn" class="btn-accent" onclick="skipFrame()">BỎ QUA (DỪNG KHI ĐỔI ID)</button>
         </div>
         <p class="muted" id="screenHint">During recording, the Raspberry Pi saves the full video locally. No live video is streamed to the AI server.</p>
         <div id="progressWrap" class="hidden">
@@ -70,6 +70,7 @@
         <h3 style="margin-top: 18px;">Latest detected hit</h3>
         <div class="stat"><span>Stroke</span><span id="latestStroke">—</span></div>
         <div class="stat"><span>Điểm của cú đánh</span><strong id="latestScore">—</strong></div>
+        <button id="toggleHitBtn" type="button" class="secondary small-btn" onclick="toggleHitDetails()" aria-expanded="true" aria-controls="hit">ẨN CHI TIẾT</button>
         <pre class="hit" id="hit">No hit detected yet.</pre>
       </aside>
     </div>
@@ -96,26 +97,11 @@
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel hidden" id="cameraPanel">
       <div class="camera-preview">
         <h3>Camera Preview</h3>
-        <img
-          id="livePreview"
-          src=""
-          alt="Waiting for Raspberry Pi camera..."
-          style="
-            width: 100%;
-            max-width: 900px;
-            aspect-ratio: 16 / 9;
-            object-fit: contain;
-            background: #111;
-            border-radius: 10px;
-            display: block;
-          "
-        />
-        <p id="previewStatus" class="muted" style="margin: 10px 0 0;">
-          Waiting for camera...
-        </p>
+        <img id="livePreview" src="" alt="Waiting for Raspberry Pi camera...">
+        <p id="previewStatus" class="muted">Waiting for camera...</p>
       </div>
     </section>
 
@@ -132,6 +118,6 @@
     </div>
   </main>
 
-  <script src="app.js?v=10"></script>
+  <script src="app.js?v=16"></script>
 </body>
 </html>

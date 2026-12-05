@@ -40,3 +40,9 @@ venv/
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+video_owners.json
+video_owners.tmp
+smashmentor.db
+smashmentor.db-shm
+smashmentor.db-wal

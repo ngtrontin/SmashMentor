@@ -1,9 +1,39 @@
-const STORAGE_USERS_KEY = 'smashvision_users_v1';
-const STORAGE_CURRENT_KEY = 'smashvision_current_user_v1';
+const STORAGE_GUEST_KEY = 'smashvision_guest_v1';
+const STORAGE_TOKEN_KEY = 'smashvision_token_v2';
 
-const MOCK_HIT_IDS = new Set(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
-const MOCK_VIDEO_IDS = new Set(['v1', 'v2']);
-const MOCK_FILENAMES = new Set(['session_rally_01.mp4', 'session_rally_02.mp4']);
+// Tự động trỏ sang cổng 8000 nếu người dùng mở nhầm qua Live Server (vd: cổng 5500) hoặc file://
+const API_BASE = (() => {
+  if (window.location.protocol === 'file:') return 'http://localhost:8000';
+  const host = window.location.hostname;
+  const port = window.location.port;
+  if ((host === 'localhost' || host === '127.0.0.1') && port && port !== '8000') {
+    return `http://${host}:8000`;
+  }
+  return '';
+})();
+
+function getStoredToken() {
+  try {
+    return localStorage.getItem(STORAGE_TOKEN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function setStoredToken(token) {
+  try {
+    if (token) localStorage.setItem(STORAGE_TOKEN_KEY, token);
+    else localStorage.removeItem(STORAGE_TOKEN_KEY);
+  } catch {
+    /* bỏ qua */
+  }
+}
+
+function apiUrl(path) {
+  if (!path) return path;
+  if (path.startsWith('http://') || path.startsWith('https://')) return path;
+  return API_BASE + path;
+}
 
 const STROKE_LABELS = {
   smash: { name: 'Smash (Đập cầu)', color: '#f87171' },
@@ -39,79 +69,42 @@ const PHASE_LABELS = {
   after_hit: 'Sau đánh'
 };
 
-function createDefaultData() {
-  return {
-    hits: [],
-    videos: []
-  };
+let authenticatedUser = null;
+let accountVideos = [];
+let accountHits = [];
+let guestHeartbeatTimer = null;
+
+/* ===================== KHÁCH (CHƯA ĐĂNG NHẬP) =====================
+ * Dữ liệu của khách gắn với guest_id trong sessionStorage và tự động được
+ * server xóa sau khi khách rời trang hoặc đăng nhập tài khoản thật.
+ */
+function createGuestId() {
+  if (window.crypto && crypto.getRandomValues) {
+    return 'g' + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return 'g' + Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
 
-function getUsers() {
+function saveGuest(guest) {
   try {
-    return JSON.parse(localStorage.getItem(STORAGE_USERS_KEY) || '[]');
+    sessionStorage.setItem(STORAGE_GUEST_KEY, JSON.stringify(guest));
   } catch {
-    return [];
+    /* sessionStorage không khả dụng */
   }
 }
 
-function saveUsers(users) {
-  localStorage.setItem(STORAGE_USERS_KEY, JSON.stringify(users));
-}
-
-function purgeMockDataFromStorage() {
-  const users = getUsers();
-  let changed = false;
-  for (const user of users) {
-    if (Array.isArray(user.hits)) {
-      const cleanedHits = user.hits.filter(
-        h => !MOCK_HIT_IDS.has(h.id) && !MOCK_FILENAMES.has(h.video)
-      );
-      if (cleanedHits.length !== user.hits.length) {
-        user.hits = cleanedHits;
-        changed = true;
-      }
+function getGuest() {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_GUEST_KEY);
+    if (raw) {
+      const g = JSON.parse(raw);
+      if (g && g.id) return g;
     }
-    if (Array.isArray(user.videos)) {
-      const cleanedVideos = user.videos.filter(
-        v => !MOCK_VIDEO_IDS.has(v.id) && !MOCK_FILENAMES.has(v.filename)
-      );
-      if (cleanedVideos.length !== user.videos.length) {
-        user.videos = cleanedVideos;
-        changed = true;
-      }
-    }
+  } catch {
+    /* tạo mới bên dưới */
   }
-  if (changed) {
-    saveUsers(users);
-  }
-}
-
-function getCurrentUserEmail() {
-  return localStorage.getItem(STORAGE_CURRENT_KEY);
-}
-
-function getCurrentUser() {
-  const email = getCurrentUserEmail();
-  if (!email) return null;
-  const users = getUsers();
-  return users.find(u => u.email === email) || null;
-}
-
-function updateCurrentUser(mutator) {
-  const email = getCurrentUserEmail();
-  const users = getUsers();
-  const idx = users.findIndex(u => u.email === email);
-  if (idx === -1) return null;
-  mutator(users[idx]);
-  saveUsers(users);
-  return users[idx];
-}
-
-function ensureGuestFallback() {
-  let user = getCurrentUser();
-  if (user) return user;
-  const defaults = createDefaultData();
-  return {
+  const guest = {
+    id: createGuestId(),
     name: 'Khách trải nghiệm',
     email: '',
     height: 172,
@@ -119,10 +112,137 @@ function ensureGuestFallback() {
     hand: 'Tay phải',
     level: 'Trung bình - Khá',
     goal: 'Tối ưu góc đập smash và độ ổn định khi di chuyển lên lưới',
-    hits: defaults.hits,
-    videos: defaults.videos,
     isGuest: true
   };
+  saveGuest(guest);
+  return guest;
+}
+
+function getCurrentUser() {
+  return authenticatedUser;
+}
+
+function getActiveUser() {
+  return authenticatedUser || getGuest();
+}
+
+function ensureGuestFallback() {
+  return getActiveUser();
+}
+
+function discardGuestData() {
+  let guestId = null;
+  try {
+    const raw = sessionStorage.getItem(STORAGE_GUEST_KEY);
+    if (raw) guestId = JSON.parse(raw).id;
+    sessionStorage.removeItem(STORAGE_GUEST_KEY);
+  } catch {
+    /* bỏ qua */
+  }
+  if (guestId) {
+    fetch(apiUrl(`/api/guest/cleanup?guest_id=${encodeURIComponent(guestId)}`), {
+      method: 'POST',
+      credentials: API_BASE ? 'omit' : 'same-origin',
+      keepalive: true
+    }).catch(() => {});
+  }
+}
+
+function startGuestHeartbeat() {
+  if (authenticatedUser || guestHeartbeatTimer) return;
+  const guestId = getGuest().id;
+  const ping = () => {
+    if (authenticatedUser) return;
+    fetch(apiUrl(`/api/guest/ping?guest_id=${encodeURIComponent(guestId)}`), {
+      method: 'POST',
+      credentials: API_BASE ? 'omit' : 'same-origin',
+      keepalive: true
+    }).catch(() => {});
+  };
+  ping();
+  guestHeartbeatTimer = setInterval(ping, 20000);
+  window.addEventListener('pageshow', e => {
+    if (e.persisted) ping();
+  });
+  window.addEventListener('pagehide', () => {
+    if (!authenticatedUser && navigator.sendBeacon) {
+      navigator.sendBeacon(apiUrl(`/api/guest/leaving?guest_id=${encodeURIComponent(guestId)}`));
+    }
+  });
+}
+
+function getApiHeaders(extra = {}) {
+  const headers = { ...extra };
+  const tok = getStoredToken();
+  if (tok) {
+    headers['Authorization'] = 'Bearer ' + tok;
+  } else if (!authenticatedUser) {
+    headers['X-Guest-Id'] = getGuest().id;
+  }
+  return headers;
+}
+
+function withGuestQuery(url) {
+  if (!url.startsWith('/api/')) return url;
+  let full = url;
+  const tok = getStoredToken();
+  if (!authenticatedUser && !tok) {
+    const sep = full.includes('?') ? '&' : '?';
+    full = `${full}${sep}guest_id=${encodeURIComponent(getGuest().id)}`;
+  }
+  return apiUrl(full);
+}
+
+function resolveMediaUrl(url) {
+  if (!url) return '';
+  let full = apiUrl(url);
+  const tok = getStoredToken();
+  if (tok && API_BASE && !full.includes('token=')) {
+    const sep = full.includes('?') ? '&' : '?';
+    full = `${full}${sep}token=${encodeURIComponent(tok)}`;
+  }
+  return full;
+}
+
+async function api(url, method = 'GET', jsonBody = null) {
+  const opts = {
+    method,
+    credentials: API_BASE ? 'omit' : 'same-origin',
+    headers: getApiHeaders(jsonBody ? { 'Content-Type': 'application/json' } : {})
+  };
+  if (jsonBody !== null) {
+    opts.body = JSON.stringify(jsonBody);
+  }
+  const r = await fetch(withGuestQuery(url), opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 405) {
+      throw new Error('Máy chủ Python đang chạy bản cũ. Hãy tắt host_server.py (Ctrl+C) rồi chạy lại python host_server.py.');
+    }
+    throw new Error(data.detail || `HTTP ${r.status}`);
+  }
+  return data;
+}
+
+async function loadAuthUser() {
+  try {
+    const res = await fetch(apiUrl('/api/auth/me'), {
+      credentials: API_BASE ? 'omit' : 'same-origin',
+      headers: getApiHeaders(),
+      cache: 'no-store'
+    });
+    if (res.ok) {
+      const data = await res.json();
+      authenticatedUser = data.authenticated ? data.user : null;
+      if (!authenticatedUser) setStoredToken('');
+    } else {
+      authenticatedUser = null;
+    }
+  } catch {
+    authenticatedUser = null;
+  }
+  renderNavbarUser();
+  return authenticatedUser;
 }
 
 function getInitials(name) {
@@ -148,8 +268,20 @@ function renderNavbarUser() {
   }
 }
 
-function logoutUser() {
-  localStorage.removeItem(STORAGE_CURRENT_KEY);
+async function logoutUser() {
+  try {
+    await fetch(apiUrl('/api/auth/logout'), {
+      method: 'POST',
+      credentials: API_BASE ? 'omit' : 'same-origin',
+      headers: getApiHeaders()
+    });
+  } catch {
+    /* tiếp tục chuyển trang */
+  }
+  setStoredToken('');
+  authenticatedUser = null;
+  accountVideos = [];
+  accountHits = [];
   window.location.href = 'login.html';
 }
 
@@ -169,6 +301,7 @@ function formatHitScore(scoreVal) {
   return `${num.toFixed(1)} / 100`;
 }
 
+/* ===================== ĐĂNG NHẬP & ĐĂNG KÝ (SQLITE BACKEND) ===================== */
 function switchAuthTab(tab) {
   const isLogin = tab === 'login';
   document.getElementById('tabLogin').classList.toggle('active', isLogin);
@@ -190,7 +323,7 @@ function showAuthMessage(text, isError) {
   el.textContent = text;
 }
 
-function handleRegister(e) {
+async function handleRegister(e) {
   e.preventDefault();
   const name = document.getElementById('regName').value.trim();
   const email = document.getElementById('regEmail').value.trim().toLowerCase();
@@ -206,86 +339,93 @@ function handleRegister(e) {
     return;
   }
 
-  const users = getUsers();
-  if (users.some(u => u.email === email)) {
-    showAuthMessage('Email này đã được đăng ký. Vui lòng đăng nhập.', true);
-    return;
+  try {
+    const res = await fetch(apiUrl('/api/auth/register'), {
+      method: 'POST',
+      credentials: API_BASE ? 'omit' : 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, email, password, height, weight, hand, level })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = res.status === 405
+        ? 'Máy chủ Python đang chạy bản cũ. Hãy tắt host_server.py (Ctrl+C) và chạy lại python host_server.py!'
+        : (data.detail || 'Không thể đăng ký tài khoản.');
+      showAuthMessage(msg, true);
+      return;
+    }
+    if (data.token) setStoredToken(data.token);
+    authenticatedUser = data.user;
+    discardGuestData();
+    showAuthMessage('Đăng ký thành công! Đang chuyển tới trang hồ sơ...', false);
+    setTimeout(() => {
+      window.location.href = 'profile.html';
+    }, 500);
+  } catch (err) {
+    showAuthMessage('Lỗi kết nối máy chủ (hãy kiểm tra python host_server.py đã bật chưa): ' + err.message, true);
   }
-
-  const defaults = createDefaultData();
-  const newUser = {
-    name,
-    email,
-    password,
-    height,
-    weight,
-    hand,
-    level,
-    goal: 'Cải thiện độ chính xác đường cầu và tư thế đánh',
-    hits: defaults.hits,
-    videos: defaults.videos
-  };
-  users.push(newUser);
-  saveUsers(users);
-  localStorage.setItem(STORAGE_CURRENT_KEY, email);
-  showAuthMessage('Đăng ký thành công! Đang chuyển tới trang hồ sơ...', false);
-  setTimeout(() => {
-    window.location.href = 'profile.html';
-  }, 600);
 }
 
-function handleLogin(e) {
+async function handleLogin(e) {
   e.preventDefault();
   const email = document.getElementById('loginEmail').value.trim().toLowerCase();
   const password = document.getElementById('loginPassword').value;
-  const users = getUsers();
-  const found = users.find(u => u.email === email && u.password === password);
-  if (!found) {
-    showAuthMessage('Sai email hoặc mật khẩu.', true);
-    return;
-  }
-  localStorage.setItem(STORAGE_CURRENT_KEY, found.email);
-  showAuthMessage('Đăng nhập thành công! Đang chuyển hướng...', false);
-  setTimeout(() => {
-    window.location.href = 'profile.html';
-  }, 500);
-}
 
-function demoLogin() {
-  const demoEmail = 'demo@smashvision.vn';
-  const users = getUsers();
-  if (!users.some(u => u.email === demoEmail)) {
-    const defaults = createDefaultData();
-    users.push({
-      name: 'Võ Quốc Bình',
-      email: demoEmail,
-      password: 'demo123',
-      height: 174,
-      weight: 66,
-      hand: 'Tay phải',
-      level: 'Trung bình - Khá',
-      goal: 'Nâng tốc độ đập cầu Smash và ổn định bộ chân lên lưới',
-      hits: defaults.hits,
-      videos: defaults.videos
+  try {
+    const res = await fetch(apiUrl('/api/auth/login'), {
+      method: 'POST',
+      credentials: API_BASE ? 'omit' : 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password })
     });
-    saveUsers(users);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = res.status === 405
+        ? 'Máy chủ Python đang chạy bản cũ. Hãy tắt host_server.py (Ctrl+C) và chạy lại python host_server.py!'
+        : (data.detail || 'Sai email hoặc mật khẩu.');
+      showAuthMessage(msg, true);
+      return;
+    }
+    if (data.token) setStoredToken(data.token);
+    authenticatedUser = data.user;
+    discardGuestData();
+    showAuthMessage('Đăng nhập thành công! Đang chuyển hướng...', false);
+    setTimeout(() => {
+      window.location.href = 'profile.html';
+    }, 450);
+  } catch (err) {
+    showAuthMessage('Lỗi kết nối máy chủ (hãy kiểm tra python host_server.py đã bật chưa): ' + err.message, true);
   }
-  localStorage.setItem(STORAGE_CURRENT_KEY, demoEmail);
-  window.location.href = 'profile.html';
 }
 
+async function demoLogin() {
+  try {
+    const res = await fetch(apiUrl('/api/auth/demo'), {
+      method: 'POST',
+      credentials: API_BASE ? 'omit' : 'same-origin'
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = res.status === 405
+        ? 'Máy chủ Python đang chạy bản cũ. Hãy tắt host_server.py (Ctrl+C) và chạy lại python host_server.py!'
+        : (data.detail || 'Không thể đăng nhập tài khoản mẫu.');
+      showAuthMessage(msg, true);
+      return;
+    }
+    if (data.token) setStoredToken(data.token);
+    authenticatedUser = data.user;
+    discardGuestData();
+    window.location.href = 'profile.html';
+  } catch (err) {
+    showAuthMessage('Lỗi kết nối máy chủ (hãy kiểm tra python host_server.py đã bật chưa): ' + err.message, true);
+  }
+}
+
+/* ===================== BẢNG ĐIỀU KHIỂN PHÂN TÍCH ===================== */
 let latest = { detections: [] };
 let lastSavedHitKey = '';
-let lastSavedVideoName = '';
 let lastSelectionKey = '';
 let sessionHits = [];
-
-async function api(url, method = 'GET') {
-  const r = await fetch(url, { method });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
-  return data;
-}
 
 function showProcessing(title, detail, showSpinner = true) {
   document.getElementById('processing').style.display = 'block';
@@ -305,10 +445,15 @@ function showIdle(text) {
 }
 
 async function startSession() {
+  if (!latest.pi_connected) {
+    alert('Raspberry Pi đang OFFLINE (chưa kết nối). ');
+    return;
+  }
   try {
     await api('/api/start', 'POST');
     sessionHits = [];
     renderSessionHitsTable();
+    refreshDashboard();
   } catch (e) {
     alert(e.message);
   }
@@ -316,16 +461,30 @@ async function startSession() {
 
 async function stopSession() {
   try {
-    await api('/api/stop', 'POST');
+    const res = await api('/api/stop', 'POST');
+    if (res && res.ok === false && res.message) {
+      alert(res.message);
+    }
+    refreshDashboard();
   } catch (e) {
     alert(e.message);
   }
 }
 
-async function skipFrame(count = 1) {
+async function resetSession() {
   try {
     lastSelectionKey = '';
-    await api(`/api/skip-frame?count=${encodeURIComponent(count)}`, 'POST');
+    await api('/api/reset', 'POST');
+    refreshDashboard();
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function skipFrame() {
+  try {
+    lastSelectionKey = '';
+    await api('/api/skip-frame?count=1&mode=id_change', 'POST');
     refreshDashboard();
   } catch (e) {
     alert(e.message);
@@ -355,6 +514,15 @@ async function pickTarget(e) {
       return;
     }
   }
+}
+
+function toggleHitDetails() {
+  const pre = document.getElementById('hit');
+  const btn = document.getElementById('toggleHitBtn');
+  if (!pre || !btn) return;
+  const nowHidden = pre.classList.toggle('hidden');
+  btn.textContent = nowHidden ? 'HIỆN CHI TIẾT' : 'ẨN CHI TIẾT';
+  btn.setAttribute('aria-expanded', String(!nowHidden));
 }
 
 function describeJointCorrection(joint, deviation) {
@@ -453,17 +621,13 @@ function isTechnicalAngleAdvice(text) {
 
 function getHumanFriendlyAdvice(hitLike, stroke, candidateText = '') {
   const candidate = String(candidateText || '').trim();
-
-  // Keep already-natural coaching text, but never show legacy numeric angle reports.
   if (candidate && !isTechnicalAngleAdvice(candidate)) {
     return candidate;
   }
-
   const fallback = buildFallbackAngleAdvice(hitLike || {}, stroke || 'smash');
   if (fallback && !isTechnicalAngleAdvice(fallback)) {
     return fallback;
   }
-
   const strokeName = STROKE_LABELS[stroke]?.name || stroke || 'động tác';
   return `Hãy thực hiện ${strokeName} chậm và đúng tư thế trước. Giữ cơ thể thăng bằng, phối hợp chân, thân người và tay nhịp nhàng; sau đó tăng dần tốc độ khi đã quen động tác.`;
 }
@@ -481,9 +645,10 @@ async function fetchGeminiCoachAdvice(hitLike, stroke) {
   }
 
   try {
-    const r = await fetch('/api/coach-advice', {
+    const r = await fetch(withGuestQuery('/api/coach-advice'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: API_BASE ? 'omit' : 'same-origin',
+      headers: getApiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         stroke,
         overall_score: overallScore,
@@ -491,6 +656,7 @@ async function fetchGeminiCoachAdvice(hitLike, stroke) {
         angles_by_phase: anglesByPhase,
         joint_details: jointDetails,
         hit_number: hitLike.hit_number ?? hitLike.hitNumber ?? null,
+        hit_id: hitLike.hit_id ?? (Number.isInteger(hitLike.id) ? hitLike.id : null),
         frame: hitLike.frame ?? null,
         timestamp_seconds: hitLike.timestamp_seconds ?? null
       })
@@ -503,19 +669,11 @@ async function fetchGeminiCoachAdvice(hitLike, stroke) {
   }
 }
 
-function updateHitFeedbackInState(hitId, adviceText) {
+function updateHitFeedbackInState(hitKey, adviceText) {
   if (!adviceText) return;
-  sessionHits = sessionHits.map(item => (item.id === hitId ? { ...item, feedback: adviceText } : item));
+  sessionHits = sessionHits.map(item => (item.localId === hitKey ? { ...item, feedback: adviceText } : item));
   if (document.body.dataset.page === 'dashboard') {
     renderSessionHitsTable();
-  }
-  if (getCurrentUser()) {
-    updateCurrentUser(user => {
-      user.hits = (user.hits || []).map(item => (item.id === hitId ? { ...item, feedback: adviceText } : item));
-    });
-    if (document.body.dataset.page === 'profile') {
-      renderHitHistory();
-    }
   }
 }
 
@@ -547,7 +705,7 @@ function renderSessionHitsTable() {
     .join('');
 }
 
-function recordDetectedHitToUser(status) {
+function recordDetectedHitToSession(status) {
   if (!status.last_hit) return;
   const key = JSON.stringify(status.last_hit) + '|' + (status.video_name || '') + '|' + (status.session_id || '');
   if (key === lastSavedHitKey) return;
@@ -569,10 +727,11 @@ function recordDetectedHitToUser(status) {
   );
   const overallScore = status.last_hit.score?.overall_score ?? status.last_hit.overall_score ?? null;
   const initialAdvice = buildFallbackAngleAdvice(status.last_hit, stroke);
-  const hitId = 'h_' + Date.now() + '_' + (status.last_hit.hit_number || sessionHits.length + 1);
+  const localId = 'h_' + Date.now() + '_' + (status.last_hit.hit_number || sessionHits.length + 1);
 
   const hitRecord = {
-    id: hitId,
+    localId,
+    hit_id: status.last_hit.hit_id ?? null,
     hit_number: status.last_hit.hit_number ?? (sessionHits.length + 1),
     time: new Date().toLocaleString('vi-VN'),
     video: status.video_name || 'live_session.mp4',
@@ -589,59 +748,8 @@ function recordDetectedHitToUser(status) {
   sessionHits.unshift(hitRecord);
   renderSessionHitsTable();
 
-  if (getCurrentUser()) {
-    updateCurrentUser(user => {
-      user.hits = user.hits || [];
-      user.hits.unshift(hitRecord);
-    });
-  }
-
   fetchGeminiCoachAdvice(status.last_hit, stroke).then(advice => {
-    updateHitFeedbackInState(hitId, advice);
-  });
-}
-
-function recordCompletedVideoToUser(status) {
-  if (status.phase !== 'completed' || !status.video_name || !getCurrentUser()) return;
-  if (status.video_name === lastSavedVideoName) return;
-  lastSavedVideoName = status.video_name;
-
-  updateCurrentUser(user => {
-    user.videos = user.videos || [];
-    const videoHits = (user.hits || []).filter(h => h.video === status.video_name);
-    const counts = {};
-    for (const h of videoHits) {
-      counts[h.stroke] = (counts[h.stroke] || 0) + 1;
-    }
-    const topStroke = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0]
-      || (status.last_hit?.stroke || status.last_hit?.label || '').toLowerCase()
-      || 'none';
-
-    const hitCount = videoHits.length;
-    const summaryNote = hitCount > 0
-      ? `AI nhận diện ${hitCount} cú đánh qua ${status.processed_frames || 0} khung hình.`
-      : `Đã xử lý xong ${status.processed_frames || 0} khung hình, chưa ghi nhận cú đánh rõ ràng.`;
-
-    const existing = user.videos.find(v => v.filename === status.video_name);
-    if (existing) {
-      existing.mainStroke = topStroke;
-      existing.hitCount = hitCount;
-      existing.note = summaryNote;
-      existing.url = '/uploaded_videos/' + encodeURIComponent(status.video_name);
-      existing.source = 'server';
-    } else {
-      user.videos.unshift({
-        id: 'v_' + Date.now(),
-        title: status.video_name.replace(/\.mp4$/i, ''),
-        filename: status.video_name,
-        date: new Date().toLocaleDateString('vi-VN'),
-        mainStroke: topStroke,
-        hitCount,
-        note: summaryNote,
-        url: '/uploaded_videos/' + encodeURIComponent(status.video_name),
-        source: 'server'
-      });
-    }
+    updateHitFeedbackInState(localId, advice);
   });
 }
 
@@ -653,6 +761,9 @@ async function refreshDashboard() {
     document.getElementById('pi').textContent = latest.pi_connected ? 'ONLINE' : 'OFFLINE';
     document.getElementById('pi').className = latest.pi_connected ? 'good' : 'warning';
     document.getElementById('videoName').textContent = latest.video_name || '—';
+
+    const cameraPanel = document.getElementById('cameraPanel');
+    if (cameraPanel) cameraPanel.classList.toggle('hidden', !latest.pi_connected);
     document.getElementById('frames').textContent = `${latest.processed_frames || 0} / ${latest.video_frames || 0}`;
     document.getElementById('target').textContent = latest.target_id ?? '—';
     document.getElementById('event').textContent = latest.event || '—';
@@ -679,12 +790,16 @@ async function refreshDashboard() {
 
     document.getElementById('hit').textContent = latest.last_hit ? JSON.stringify(latest.last_hit, null, 2) : 'No hit detected yet.';
 
-    recordDetectedHitToUser(latest);
-    recordCompletedVideoToUser(latest);
+    recordDetectedHitToSession(latest);
 
     const recording = ['recording_starting', 'recording'].includes(p);
     document.getElementById('startBtn').disabled = !['idle', 'completed', 'error'].includes(p);
     document.getElementById('stopBtn').disabled = !recording;
+    const resetBtn = document.getElementById('resetBtn');
+    if (resetBtn) {
+      const canCancel = ['recording_starting', 'recording', 'waiting_upload', 'uploading', 'processing', 'waiting_selection'].includes(p);
+      resetBtn.classList.toggle('hidden', !canCancel);
+    }
 
     const skipControls = document.getElementById('skipControls');
     if (skipControls) {
@@ -703,7 +818,7 @@ async function refreshDashboard() {
     const img = document.getElementById('selectionImage');
     if (p === 'waiting_selection') {
       document.getElementById('screenTitle').textContent = 'Select target player';
-      document.getElementById('screenHint').textContent = 'Nhấn vào khung người chơi cần phân tích. Nếu người chơi bị khuất sau người khác, hãy nhấn nút BỎ QUA ngay bên trên.';
+      document.getElementById('screenHint').textContent = 'Nhấn vào khung người chơi cần phân tích. Nếu người chơi bị khuất sau người khác, hãy nhấn nút BỎ QUA ngay bên trên (hệ thống sẽ bỏ qua cho tới khi có ID người chơi mới).';
       document.getElementById('processing').style.display = 'none';
       img.style.display = 'block';
       document.getElementById('idleText').style.display = 'none';
@@ -711,7 +826,7 @@ async function refreshDashboard() {
       const selKey = `${latest.session_id || ''}_${latest.processed_frames || 0}`;
       if (selKey !== lastSelectionKey) {
         lastSelectionKey = selKey;
-        img.src = '/api/selection-frame.jpg?t=' + Date.now();
+        img.src = resolveMediaUrl(withGuestQuery('/api/selection-frame.jpg?t=' + Date.now()));
       }
     } else {
       lastSelectionKey = '';
@@ -734,9 +849,16 @@ async function refreshDashboard() {
       } else if (p === 'error') {
         document.getElementById('screenTitle').textContent = 'Processing error';
         showProcessing('ERROR', latest.error || latest.event || 'Unknown error', false);
+      } else if (p === 'busy_other') {
+        document.getElementById('screenTitle').textContent = 'Hệ thống đang bận';
+        document.getElementById('screenHint').textContent = 'Một người dùng khác đang ghi hình hoặc phân tích. Bạn có thể bắt đầu sau khi họ hoàn tất.';
+        showProcessing('HỆ THỐNG ĐANG BẬN', latest.event || 'Vui lòng chờ người dùng khác hoàn tất.', true);
       } else {
         document.getElementById('screenTitle').textContent = 'Session monitor';
-        showIdle('Press START RECORDING to begin.');
+        const idleMsg = latest.pi_connected
+          ? 'Press START RECORDING to begin.'
+          : 'Raspberry Pi đang OFFLINE ';
+        showIdle(idleMsg);
         document.getElementById('screenHint').textContent = 'Pi records locally. The full video is uploaded only after STOP.';
       }
     }
@@ -745,9 +867,7 @@ async function refreshDashboard() {
   }
 }
 
-let serverVideosCache = [];
-const sessionBlobUrls = {};
-
+/* ===================== TRANG HỒ SƠ & DỮ LIỆU THEO TÀI KHOẢN ===================== */
 function calculateBmi(heightCm, weightKg) {
   const h = Number(heightCm) / 100;
   if (!h || !weightKg) return { value: 0, text: 'Chưa có dữ liệu', cls: 'badge-amber' };
@@ -760,12 +880,12 @@ function calculateBmi(heightCm, weightKg) {
 function renderProfile() {
   const user = ensureGuestFallback();
   const bmi = calculateBmi(user.height, user.weight);
-  const hits = user.hits || [];
+  const hits = accountHits;
 
   document.getElementById('profileAvatar').textContent = getInitials(user.name);
   document.getElementById('profileName').textContent = user.name;
   document.getElementById('profileSub').textContent = user.isGuest
-    ? 'Chế độ khách · Đăng nhập để lưu lâu dài dữ liệu cá nhân'
+    ? 'Chế độ khách · Dữ liệu tạm thời sẽ tự xóa khi rời web. Đăng nhập để lưu lâu dài theo tài khoản.'
     : `${user.email} · Mục tiêu: ${user.goal || 'Nâng cao kỹ thuật cầu lông'}`;
 
   document.getElementById('profileLevelBadge').textContent = user.level || 'Phong trào';
@@ -903,19 +1023,142 @@ function renderPoseAnalysis(user, counts, avgConfPct, topStrokeKey, hits = []) {
     .join('');
 }
 
+/* ===================== PHÂN TRANG ===================== */
+const HITS_PER_PAGE = 20;
+const VIDEOS_PER_PAGE = 9;
+let hitPage = 1;
+let videoPage = 1;
+
+function getPageItems(current, total) {
+  if (total <= 3) return Array.from({ length: total }, (_, i) => i + 1);
+  if (current <= 2) return [1, 2, 3, 'ellipsis'];
+  const items = ['ellipsis', current - 1, current];
+  if (current < total) items.push(current + 1);
+  if (current + 1 < total) items.push('ellipsis');
+  return items;
+}
+
+function ensurePaginationBox(containerId) {
+  let box = document.getElementById(containerId);
+  if (box) return box;
+  let anchor = null;
+  if (containerId === 'hitPagination') {
+    const body = document.getElementById('hitHistoryBody');
+    anchor = body ? body.closest('.table-wrap') : null;
+  } else if (containerId === 'videoPagination') {
+    anchor = document.getElementById('videoGrid');
+  }
+  if (!anchor || !anchor.parentNode) return null;
+  box = document.createElement('div');
+  box.id = containerId;
+  box.className = 'pagination hidden';
+  anchor.parentNode.insertBefore(box, anchor.nextSibling);
+  return box;
+}
+
+function renderPagination(containerId, current, total, goFn) {
+  const box = ensurePaginationBox(containerId);
+  if (!box) return;
+  if (total <= 1) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  box.classList.remove('hidden');
+
+  const inputId = containerId + 'Input';
+  const buttons = getPageItems(current, total)
+    .map(it =>
+      it === 'ellipsis'
+        ? '<span class="page-ellipsis">…</span>'
+        : `<button type="button" class="page-btn${it === current ? ' active' : ''}" ${it === current ? 'aria-current="page"' : ''} onclick="${goFn}(${it})">${it}</button>`
+    )
+    .join('');
+
+  box.innerHTML = `
+    ${buttons}
+    <span class="page-info">Trang ${current} / ${total}</span>
+    <span class="page-jump">
+      <input type="number" id="${inputId}" min="1" max="${total}" placeholder="Tìm trang..."
+        onkeydown="if(event.key==='Enter'){jumpToPage('${containerId}', ${total}, '${goFn}')}">
+      <button type="button" class="btn-accent btn-sm" onclick="jumpToPage('${containerId}', ${total}, '${goFn}')">Đi</button>
+    </span>
+  `;
+}
+
+function jumpToPage(containerId, total, goFn) {
+  const input = document.getElementById(containerId + 'Input');
+  if (!input) return;
+  const n = parseInt(input.value, 10);
+  if (!Number.isFinite(n)) return;
+  window[goFn](Math.min(Math.max(n, 1), total));
+}
+
+function scrollPanelIntoView(childId) {
+  const panel = document.getElementById(childId)?.closest('.panel');
+  if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function goHitPage(n) {
+  hitPage = n;
+  renderHitHistory();
+  scrollPanelIntoView('hitHistoryBody');
+}
+
+function goVideoPage(n) {
+  videoPage = n;
+  renderVideos();
+  scrollPanelIntoView('videoGrid');
+}
+
+function onHitFilterChange() {
+  hitPage = 1;
+  renderHitHistory();
+}
+
+function onVideoSearchChange() {
+  videoPage = 1;
+  renderVideos();
+}
+
+function getVideoDisplayName(filename) {
+  const raw = String(filename || '').trim();
+  if (!raw) return '—';
+  const extMatch = raw.match(/(\.[a-z0-9]{2,4})$/i);
+  const ext = extMatch ? extMatch[1] : '';
+  let name = ext ? raw.slice(0, -ext.length) : raw;
+  const piMatch = name.match(/^[0-9a-f]{32}_(.+?)_\d{8}_\d{6}_[0-9a-f]{8}$/i);
+  if (piMatch) {
+    name = piMatch[1];
+  } else {
+    name = name.replace(/_\d{8}_\d{6}(?:_[0-9a-f]{6})?$/i, '') || name;
+  }
+  return name + ext;
+}
+
+function getShortStrokeName(name) {
+  return String(name || '').split(' (')[0].trim();
+}
+
 function renderHitHistory() {
   const tbody = document.getElementById('hitHistoryBody');
   if (!tbody) return;
-  const user = ensureGuestFallback();
+  tbody.closest('table')?.classList.add('hit-history-table');
   const filter = document.getElementById('hitFilterSelect')?.value || 'all';
-  const rows = (user.hits || []).filter(h => filter === 'all' || h.stroke === filter);
+  const rows = accountHits.filter(h => filter === 'all' || h.stroke === filter);
 
   if (rows.length === 0) {
     tbody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center; padding:18px;">Chưa có dữ liệu đường cầu. Hãy quay hoặc tải video lên để bắt đầu phân tích.</td></tr>`;
+    renderPagination('hitPagination', 1, 1, 'goHitPage');
     return;
   }
 
-  tbody.innerHTML = rows
+  const totalHitPages = Math.max(1, Math.ceil(rows.length / HITS_PER_PAGE));
+  hitPage = Math.min(Math.max(hitPage, 1), totalHitPages);
+  const pageRows = rows.slice((hitPage - 1) * HITS_PER_PAGE, hitPage * HITS_PER_PAGE);
+  renderPagination('hitPagination', hitPage, totalHitPages, 'goHitPage');
+
+  tbody.innerHTML = pageRows
     .map(h => {
       const meta = STROKE_LABELS[h.stroke] || { name: h.stroke, color: '#38bdf8' };
       const scoreText = formatHitScore(h.overall_score);
@@ -923,12 +1166,7 @@ function renderHitHistory() {
       if (
         !displayFeedback ||
         isTechnicalAngleAdvice(displayFeedback) ||
-        OLD_STATIC_TIPS.has(displayFeedback) ||
-        displayFeedback.startsWith('Nhận diện ') ||
-        displayFeedback.startsWith('Điểm góc vàng') ||
-        displayFeedback.startsWith('Điểm dáng:') ||
-        displayFeedback.startsWith('Đập cầu chưa chuẩn') ||
-        displayFeedback.startsWith('Chặn cầu chưa chắc')
+        OLD_STATIC_TIPS.has(displayFeedback)
       ) {
         displayFeedback = getHumanFriendlyAdvice(h, h.stroke, '');
       } else {
@@ -937,8 +1175,8 @@ function renderHitHistory() {
       return `
         <tr>
           <td>${escapeHtml(h.time)}</td>
-          <td><code>${escapeHtml(h.video)}</code></td>
-          <td><span class="badge" style="color:${meta.color}; border-color:${meta.color}55;">${escapeHtml(meta.name)}</span></td>
+          <td><code title="${escapeHtml(h.video)}">${escapeHtml(h.video_title || getVideoDisplayName(h.video))}</code></td>
+          <td><span class="badge" title="${escapeHtml(meta.name)}" style="color:${meta.color}; border-color:${meta.color}55; white-space:nowrap;">${escapeHtml(getShortStrokeName(meta.name))}</span></td>
           <td><strong>${escapeHtml(scoreText)}</strong></td>
           <td class="muted">${escapeHtml(displayFeedback)}</td>
         </tr>
@@ -947,62 +1185,32 @@ function renderHitHistory() {
     .join('');
 }
 
-function isHitOfVideo(hit, filename, title) {
-  const hv = String(hit.video || '').trim().toLowerCase();
-  const fn = String(filename || '').trim().toLowerCase();
-  const tt = String(title || '').trim().toLowerCase();
-  if (!hv) return false;
-  if (fn && (hv === fn || fn.endsWith('_' + hv) || hv.endsWith('_' + fn))) return true;
-  if (tt && (hv === tt || hv === tt + '.mp4' || hv.startsWith(tt + '_'))) return true;
-  return false;
-}
-
-function pruneOrphanHits() {
-  if (!getCurrentUser()) return;
-  const validFiles = new Set(serverVideosCache.map(v => String(v.filename || '').toLowerCase()));
-  const user = getCurrentUser();
-  for (const v of user.videos || []) {
-    if (v.filename) validFiles.add(String(v.filename).toLowerCase());
-  }
-  let removed = 0;
-  updateCurrentUser(u => {
-    const before = (u.hits || []).length;
-    u.hits = (u.hits || []).filter(h => {
-      const hv = String(h.video || '').toLowerCase();
-      if (!hv) return false;
-      for (const vf of validFiles) {
-        if (hv === vf || vf.endsWith('_' + hv) || hv.endsWith('_' + vf)) return true;
-      }
-      return false;
-    });
-    removed = before - u.hits.length;
-  });
-  if (removed > 0) {
-    renderProfile();
-  }
-}
-
 async function syncServerVideos() {
   try {
-    const data = await api('/api/videos');
-    if (Array.isArray(data.videos)) {
-      serverVideosCache = data.videos.map((v, i) => ({
-        id: 'srv_' + i + '_' + v.filename,
-        title: v.filename.replace(/\.mp4$/i, ''),
-        filename: v.filename,
-        date: v.modified || 'Từ Server',
-        mainStroke: 'none',
-        hitCount: v.size_mb ? `${v.size_mb} MB` : 'MP4',
-        note: 'Video lưu tại thư mục uploaded_videos trên Windows.',
-        url: v.url || ('/uploaded_videos/' + encodeURIComponent(v.filename)),
-        source: 'server'
-      }));
-      pruneOrphanHits();
-    }
+    const [videosRes, hitsRes] = await Promise.all([
+      api('/api/videos'),
+      api('/api/hits')
+    ]);
+    accountVideos = Array.isArray(videosRes.videos)
+      ? videosRes.videos.map(v => ({
+          id: String(v.id),
+          title: v.title || getVideoDisplayName(v.filename),
+          filename: v.filename,
+          date: v.modified || 'Từ Server',
+          mainStroke: v.main_stroke || 'none',
+          hitCount: v.hit_count ?? 0,
+          sizeMb: v.size_mb ?? 0,
+          note: v.note || (v.size_mb ? `Dung lượng: ${v.size_mb} MB` : ''),
+          url: resolveMediaUrl(v.url || ''),
+          source: v.source || 'server'
+        }))
+      : [];
+    accountHits = Array.isArray(hitsRes.hits) ? hitsRes.hits : [];
   } catch {
-    serverVideosCache = [];
+    accountVideos = [];
+    accountHits = [];
   }
-  renderVideos();
+  renderProfile();
 }
 
 function closeAllVideoMenus() {
@@ -1023,29 +1231,24 @@ function toggleVideoMenu(event, menuId) {
 function renderVideos() {
   const grid = document.getElementById('videoGrid');
   if (!grid) return;
-  const user = ensureGuestFallback();
   const q = (document.getElementById('videoSearch')?.value || '').trim().toLowerCase();
 
-  const merged = [...(user.videos || [])];
-  for (const sv of serverVideosCache) {
-    const match = merged.find(item => item.filename === sv.filename);
-    if (match) {
-      if (!match.url) match.url = sv.url;
-    } else {
-      merged.push(sv);
-    }
-  }
-
-  const filtered = merged.filter(
+  const filtered = accountVideos.filter(
     v => !q || (v.title || '').toLowerCase().includes(q) || (v.filename || '').toLowerCase().includes(q)
   );
 
   if (filtered.length === 0) {
-    grid.innerHTML = `<div class="muted">Chưa có video nào. Nhấn "+ Thêm video" hoặc quay bằng Raspberry Pi ở trang Phân tích.</div>`;
+    grid.innerHTML = `<div class="muted">Chưa có video nào thuộc tài khoản này. Nhấn "+ Thêm video" hoặc quay bằng Raspberry Pi ở trang Phân tích.</div>`;
+    renderPagination('videoPagination', 1, 1, 'goVideoPage');
     return;
   }
 
-  grid.innerHTML = filtered
+  const totalVideoPages = Math.max(1, Math.ceil(filtered.length / VIDEOS_PER_PAGE));
+  videoPage = Math.min(Math.max(videoPage, 1), totalVideoPages);
+  const pageVideos = filtered.slice((videoPage - 1) * VIDEOS_PER_PAGE, videoPage * VIDEOS_PER_PAGE);
+  renderPagination('videoPagination', videoPage, totalVideoPages, 'goVideoPage');
+
+  grid.innerHTML = pageVideos
     .map((v, idx) => {
       let meta = STROKE_LABELS[v.mainStroke];
       if (!meta) {
@@ -1053,7 +1256,7 @@ function renderVideos() {
           ? { name: 'Đang chờ AI phân tích', color: '#fbbf24' }
           : { name: 'Chưa có cú đánh', color: '#9fb0c3' };
       }
-      const playUrl = sessionBlobUrls[v.id] || v.url || '';
+      const playUrl = v.url || '';
       const thumbHtml = playUrl
         ? `<video src="${escapeHtml(playUrl)}" muted preload="metadata"></video>`
         : `<div class="video-placeholder">MP4 · ${escapeHtml(v.filename || 'Video luyện tập')}</div>`;
@@ -1110,7 +1313,7 @@ async function openVideoDetails(videoId, filename, title, playUrl, note) {
   const bodyEl = document.getElementById('detailModalBody');
 
   titleEl.textContent = `Chi tiết phân tích: ${title}`;
-  subEl.textContent = filename || 'Video cục bộ';
+  subEl.textContent = filename || '—';
   bodyEl.innerHTML = `<div class="muted" style="padding: 18px 0;">Đang tải dữ liệu phân tích từ máy chủ...</div>`;
   modal.classList.remove('hidden');
 
@@ -1123,41 +1326,19 @@ async function openVideoDetails(videoId, filename, title, playUrl, note) {
     }
   }
 
-  const user = ensureGuestFallback();
-  const localHits = (user.hits || []).filter(h => h.video === filename);
-
   let hitsList = [];
   let strokeCounts = { smash: 0, drive: 0, net_shot: 0, lift: 0, block: 0 };
   let avgScore = null;
   let phaseAverages = { before_hit: null, hit: null, after_hit: null };
-  let sourceLabel = 'Bộ nhớ trình duyệt';
+  let sourceLabel = 'Cơ sở dữ liệu SQLite';
 
   if (serverData && serverData.found) {
     hitsList = serverData.hits || [];
     strokeCounts = { ...strokeCounts, ...(serverData.stroke_counts || {}) };
     avgScore = serverData.avg_overall_score;
     phaseAverages = serverData.phase_averages || phaseAverages;
-    sourceLabel = `Thư mục kết quả: ${serverData.result_folder || 'match_results'}`;
-  } else if (localHits.length > 0) {
-    hitsList = localHits.map((h, i) => ({
-      hit_number: localHits.length - i,
-      frame: h.frame,
-      timestamp_seconds: h.timestamp_seconds,
-      stroke: h.stroke,
-      confidence: h.confidence,
-      overall_score: h.overall_score ?? null,
-      angles_by_phase: h.angles_by_phase ?? null,
-      joint_details: h.joint_details ?? [],
-      worst_joints: [],
-      feedback: h.feedback
-    }));
-    const scored = [];
-    for (const h of hitsList) {
-      if (strokeCounts[h.stroke] !== undefined) strokeCounts[h.stroke] += 1;
-      if (h.overall_score != null) scored.push(Number(h.overall_score));
-    }
-    if (scored.length > 0) {
-      avgScore = Number((scored.reduce((a, b) => a + b, 0) / scored.length).toFixed(2));
+    if (serverData.result_folder) {
+      sourceLabel = `SQLite · ${serverData.result_folder}`;
     }
   }
 
@@ -1219,12 +1400,16 @@ async function openVideoDetails(videoId, filename, title, playUrl, note) {
               : '—';
           const scoreText = formatHitScore(h.overall_score);
           const adviceCellId = `detail_advice_${idx}`;
-          const initialAdvice = getHumanFriendlyAdvice(h, h.stroke, h.feedback);
+          const savedAdvice = (h.feedback || '').trim();
+          const hasSavedAdvice = savedAdvice && !isTechnicalAngleAdvice(savedAdvice);
+          const initialAdvice = getHumanFriendlyAdvice(h, h.stroke, savedAdvice);
 
-          fetchGeminiCoachAdvice(h, h.stroke).then(adv => {
-            const cell = document.getElementById(adviceCellId);
-            if (cell && adv) cell.textContent = getHumanFriendlyAdvice(h, h.stroke, adv);
-          });
+          if (!hasSavedAdvice) {
+            fetchGeminiCoachAdvice(h, h.stroke).then(adv => {
+              const cell = document.getElementById(adviceCellId);
+              if (cell && adv) cell.textContent = getHumanFriendlyAdvice(h, h.stroke, adv);
+            });
+          }
 
           return `
             <tr>
@@ -1304,21 +1489,7 @@ async function deleteVideoAndData(videoId, filename, title) {
     }
   }
 
-  if (getCurrentUser()) {
-    updateCurrentUser(user => {
-      user.videos = (user.videos || []).filter(
-        v => v.id !== videoId && (!filename || v.filename !== filename)
-      );
-      user.hits = (user.hits || []).filter(h => !isHitOfVideo(h, filename, title));
-    });
-  }
-
-  serverVideosCache = serverVideosCache.filter(
-    v => v.id !== videoId && (!filename || v.filename !== filename)
-  );
-  delete sessionBlobUrls[videoId];
-
-  renderProfile();
+  await syncServerVideos();
 }
 
 function openEditProfileModal() {
@@ -1332,21 +1503,31 @@ function openEditProfileModal() {
   document.getElementById('editProfileModal').classList.remove('hidden');
 }
 
-function saveProfileChanges(e) {
+async function saveProfileChanges(e) {
   e.preventDefault();
-  if (!getCurrentUser()) {
-    alert('Vui lòng đăng nhập hoặc đăng ký tài khoản để lưu thông tin cá nhân.');
-    window.location.href = 'login.html';
-    return;
+  const payload = {
+    name: document.getElementById('editName').value.trim(),
+    height: Number(document.getElementById('editHeight').value),
+    weight: Number(document.getElementById('editWeight').value),
+    hand: document.getElementById('editHand').value,
+    level: document.getElementById('editLevel').value,
+    goal: document.getElementById('editGoal').value.trim()
+  };
+
+  if (authenticatedUser) {
+    try {
+      const res = await api('/api/profile', 'PUT', payload);
+      authenticatedUser = res.user;
+    } catch (err) {
+      alert('Không thể lưu hồ sơ: ' + err.message);
+      return;
+    }
+  } else {
+    const guest = getGuest();
+    Object.assign(guest, payload);
+    saveGuest(guest);
   }
-  updateCurrentUser(user => {
-    user.name = document.getElementById('editName').value.trim();
-    user.height = Number(document.getElementById('editHeight').value);
-    user.weight = Number(document.getElementById('editWeight').value);
-    user.hand = document.getElementById('editHand').value;
-    user.level = document.getElementById('editLevel').value;
-    user.goal = document.getElementById('editGoal').value.trim();
-  });
+
   closeModal('editProfileModal');
   renderNavbarUser();
   renderProfile();
@@ -1358,11 +1539,6 @@ function openUploadVideoModal() {
 
 async function handleAddVideo(e) {
   e.preventDefault();
-  if (!getCurrentUser()) {
-    alert('Vui lòng đăng nhập trước khi tải video phân tích.');
-    window.location.href = 'login.html';
-    return;
-  }
 
   const title = document.getElementById('vidTitle').value.trim();
   const fileInput = document.getElementById('vidFile');
@@ -1384,32 +1560,21 @@ async function handleAddVideo(e) {
   try {
     const formData = new FormData();
     formData.append('title', title);
+    if (!authenticatedUser) {
+      formData.append('guest_id', getGuest().id);
+    }
     formData.append('file', file);
 
-    const res = await fetch('/api/upload-video', {
+    const res = await fetch(apiUrl('/api/upload-video'), {
       method: 'POST',
+      credentials: API_BASE ? 'omit' : 'same-origin',
+      headers: getApiHeaders(),
       body: formData
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.detail || `HTTP ${res.status}`);
     }
-
-    const savedName = data.filename || file.name;
-    updateCurrentUser(user => {
-      user.videos = user.videos || [];
-      user.videos.unshift({
-        id: 'v_' + Date.now(),
-        title,
-        filename: savedName,
-        date: new Date().toLocaleDateString('vi-VN'),
-        mainStroke: 'pending',
-        hitCount: 0,
-        note: 'Đang chờ AI phân tích đường cầu và dáng đánh...',
-        url: data.url || ('/uploaded_videos/' + encodeURIComponent(savedName)),
-        source: 'server'
-      });
-    });
 
     window.location.href = 'index.html';
   } catch (err) {
@@ -1471,10 +1636,20 @@ async function updateCameraPreview() {
   const previewStatus = document.getElementById('previewStatus');
   if (!livePreview || !previewStatus || previewRequestInFlight) return;
 
+  if (!latest.pi_connected) {
+    const oldUrl = livePreview.dataset.objectUrl;
+    if (oldUrl) {
+      URL.revokeObjectURL(oldUrl);
+      delete livePreview.dataset.objectUrl;
+    }
+    livePreview.removeAttribute('src');
+    return;
+  }
+
   previewRequestInFlight = true;
   try {
     const response = await fetch(
-      '/api/pi/preview.jpg?t=' + Date.now(),
+      apiUrl('/api/pi/preview.jpg?t=' + Date.now()),
       { cache: 'no-store' }
     );
 
@@ -1516,17 +1691,21 @@ async function updateCameraPreview() {
   }
 }
 
-document.addEventListener('DOMContentLoaded', () => {
-  purgeMockDataFromStorage();
-  renderNavbarUser();
+document.addEventListener('DOMContentLoaded', async () => {
+  await loadAuthUser();
   const page = document.body.dataset.page;
+  if ((page === 'dashboard' || page === 'profile') && !authenticatedUser) {
+    startGuestHeartbeat();
+  }
   if (page === 'dashboard') {
     refreshDashboard();
     setInterval(refreshDashboard, 600);
     updateCameraPreview();
     setInterval(updateCameraPreview, 500);
   } else if (page === 'profile') {
+    document.getElementById('hitFilterSelect')?.addEventListener('change', () => { hitPage = 1; renderHitHistory(); });
+    document.getElementById('videoSearch')?.addEventListener('input', () => { videoPage = 1; renderVideos(); });
     renderProfile();
-    syncServerVideos();
+    await syncServerVideos();
   }
 });

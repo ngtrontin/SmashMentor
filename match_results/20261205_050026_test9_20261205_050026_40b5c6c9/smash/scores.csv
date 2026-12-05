@@ -1,6 +1,0 @@
-﻿hit_number,frame,timestamp_seconds,target_id,predicted_class,prediction_confidence,overall_score,before_hit_score,hit_score,after_hit_score,json_file
-24,2496,83.2,32,smash,0.5042343735694885,74.56,66.2,,82.92,hit_024_frame_002496.json
-25,2576,85.867,32,smash,0.8058056831359863,61.43,54.88,,67.98,hit_025_frame_002576.json
-27,2653,88.433,32,smash,0.4654035270214081,71.46,68.6,,74.31,hit_027_frame_002653.json
-32,3045,101.5,32,smash,0.6595286130905151,61.21,48.38,,74.03,hit_032_frame_003045.json
-34,3188,106.267,32,smash,0.5115490555763245,62.05,51.62,,72.48,hit_034_frame_003188.json

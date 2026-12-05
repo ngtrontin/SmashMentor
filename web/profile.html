@@ -88,7 +88,7 @@
       <div class="panel-header">
         <h3>Lịch sử đường cầu đã nhận diện</h3>
         <div class="filter-bar">
-          <select id="hitFilterSelect" onchange="renderHitHistory()">
+          <select id="hitFilterSelect" onchange="onHitFilterChange()">
             <option value="all">Tất cả đường cầu</option>
             <option value="smash">Smash (Đập cầu)</option>
             <option value="drive">Drive (Tạt cầu)</option>
@@ -112,6 +112,7 @@
           <tbody id="hitHistoryBody"></tbody>
         </table>
       </div>
+      <div class="pagination hidden" id="hitPagination"></div>
     </section>
 
     <section class="panel">
@@ -121,12 +122,13 @@
           <div class="sub">Đồng bộ tự động từ thư mục <code>uploaded_videos</code> trên máy chủ Windows và các video tải lên</div>
         </div>
         <div class="filter-bar">
-          <input type="text" id="videoSearch" placeholder="Tìm theo tên video..." oninput="renderVideos()">
+          <input type="text" id="videoSearch" placeholder="Tìm theo tên video..." oninput="onVideoSearchChange()">
           <button class="btn-accent btn-sm" onclick="openUploadVideoModal()">+ Thêm video</button>
           <button class="btn-secondary btn-sm" onclick="syncServerVideos()">Làm mới từ Server</button>
         </div>
       </div>
       <div class="video-grid" id="videoGrid"></div>
+      <div class="pagination hidden" id="videoPagination"></div>
     </section>
   </main>
 
@@ -232,6 +234,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=16"></script>
 </body>
 </html>

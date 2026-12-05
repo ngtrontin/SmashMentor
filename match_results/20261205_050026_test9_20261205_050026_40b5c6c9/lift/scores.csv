@@ -1,3 +1,0 @@
-﻿hit_number,frame,timestamp_seconds,target_id,predicted_class,prediction_confidence,overall_score,before_hit_score,hit_score,after_hit_score,json_file
-5,322,10.733,1,lift,0.5904070734977722,71.58,71.06,,72.1,hit_005_frame_000322.json
-30,2899,96.633,32,lift,0.47130200266838074,52.44,51.85,,53.02,hit_030_frame_002899.json

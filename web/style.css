@@ -351,9 +351,16 @@ button:disabled {
   border-bottom: 0;
 }
 
+.stat span:first-child {
+  flex-shrink: 0;
+}
+
 .stat span:last-child {
   font-weight: 700;
   text-align: right;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hit {
@@ -848,4 +855,138 @@ th {
   border: 1px solid #2e435e;
   margin: 2px 4px 2px 0;
   color: #cbd5e1;
+}
+
+
+/* Nút nhỏ (ẩn/hiện chi tiết cú đánh) */
+.small-btn {
+  padding: 8px 14px;
+  font-size: 12px;
+  margin: 10px 0;
+}
+
+/* Camera preview: căn giữa */
+.camera-preview {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.camera-preview h3 {
+  align-self: flex-start;
+  text-align: left;
+}
+
+.camera-preview img {
+  display: block;
+  width: 100%;
+  max-width: 900px;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: #111;
+  border-radius: 10px;
+  margin: 0 auto;
+}
+
+.camera-preview .muted {
+  margin: 10px 0 0;
+}
+
+
+/* Phân trang */
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 18px;
+}
+
+.page-btn {
+  min-width: 36px;
+  padding: 7px 10px;
+  margin: 0;
+  font-size: 13px;
+  border-radius: 8px;
+  background: var(--panel-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.page-btn:hover {
+  border-color: var(--accent);
+}
+
+.page-btn.active {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+  cursor: default;
+}
+
+.page-btn.page-nav {
+  padding: 7px 12px;
+}
+
+.page-ellipsis {
+  color: var(--muted);
+  padding: 0 4px;
+  user-select: none;
+}
+
+.page-jump {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 12px;
+}
+
+.page-jump input {
+  width: 84px;
+  padding: 7px 10px;
+  font-size: 13px;
+  margin: 0;
+}
+
+.page-jump .btn-sm {
+  margin: 0;
+}
+
+.page-info {
+  color: var(--muted);
+  font-size: 13px;
+  margin-left: 8px;
+}
+
+
+/* Bảng lịch sử đường cầu: cột Tên Video ngắn lại, Động tác không tràn/xuống dòng */
+.hit-history-table th:nth-child(2),
+.hit-history-table td:nth-child(2) {
+  width: 150px;
+  max-width: 150px;
+}
+
+.hit-history-table td:nth-child(2) code {
+  display: inline-block;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.hit-history-table th:nth-child(3),
+.hit-history-table td:nth-child(3) {
+  width: 1%;
+  white-space: nowrap;
+}
+
+.hit-history-table td:nth-child(3) .badge {
+  white-space: nowrap;
+}
+
+.hit-history-table td:nth-child(4) {
+  white-space: nowrap;
 }
