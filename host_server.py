@@ -152,7 +152,7 @@ GUEST_IDLE_EXPIRE_SEC = 180.0
 SELECTION_IDLE_TIMEOUT_SEC = 900.0
 PI_ONLINE_TIMEOUT_SEC = 6.0
 PI_START_ACK_TIMEOUT_SEC = 10.0
-PI_RECORDING_DISCONNECT_SEC = 12.0
+PI_RECORDING_DISCONNECT_SEC = 1800.0
 PI_UPLOAD_WAIT_TIMEOUT_SEC = 60000
 ACTIVE_SESSION_PHASES = {
     "recording_starting",
@@ -177,6 +177,7 @@ pi_state = {
     "recording_requested": False,
     "session_id": None,
     "owner_id": None,
+    "last_owner_id": None,
 }
 
 
@@ -2474,6 +2475,7 @@ def start_recording(request: Request):
         pi_state["recording_requested"] = True
         pi_state["session_id"] = sid
         pi_state["owner_id"] = owner_id
+        pi_state["last_owner_id"] = owner_id
         pi_state["preview_jpeg"] = None
 
     with sess["lock"]:
@@ -2568,62 +2570,47 @@ def reset_session(request: Request):
     return {"ok": True}
 
 
-@app.post("/api/upload")
-async def upload_video(
-    session_id: str = Form(...),
-    file: UploadFile = File(...),
-):
+def _prepare_pi_upload_session(session_id: str) -> tuple[str, dict]:
+    now = time.time()
     with pi_lock:
-        if session_id != pi_state["session_id"]:
-            raise HTTPException(
-                status_code=409,
-                detail="Upload session does not match current session.",
-            )
-        if pi_state["recording_requested"]:
-            raise HTTPException(
-                status_code=409,
-                detail="Stop recording before uploading.",
-            )
-        owner_id = pi_state["owner_id"]
+        pi_state["pi_last_seen"] = now
+        if pi_state["session_id"] == session_id:
+            pi_state["recording_requested"] = False
+        owner_id = pi_state.get("owner_id") or pi_state.get("last_owner_id")
 
     if not owner_id:
-        raise HTTPException(status_code=409, detail="Missing recording owner.")
+        demo_user = db.ensure_demo_user()
+        owner_id = f"user:{demo_user['id']}"
 
     sess = _get_owner_session(owner_id)
+    need_cancel = False
     with sess["lock"]:
-        if sess["phase"] not in {"waiting_upload", "uploading"}:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Cannot upload while phase={sess['phase']}",
-            )
+        if sess["phase"] in {"processing", "waiting_selection"} and sess["session_id"] != session_id:
+            need_cancel = True
+    if need_cancel:
+        _cancel_owner_session(sess, reset_to_idle=False, join_timeout=2.0)
+
+    with sess["lock"]:
+        sess["session_id"] = session_id
         sess["phase"] = "uploading"
+        sess["phase_started_at"] = now
+        sess["error"] = None
         sess["event"] = "Receiving video from Raspberry Pi..."
 
-    safe_name = Path(
-        file.filename or "recording.mp4"
-    ).name
+    return owner_id, sess
 
-    destination = UPLOAD_DIR / f"{session_id}_{safe_name}"
 
-    try:
-        with destination.open("wb") as output:
-            while True:
-                chunk = await file.read(1024 * 1024)
-
-                if not chunk:
-                    break
-
-                output.write(chunk)
-
-    except Exception:
-        destination.unlink(missing_ok=True)
-        raise
-
-    finally:
-        await file.close()
-
+def _finalize_pi_uploaded_video(
+    destination: Path,
+    safe_name: str,
+    session_id: str,
+    owner_id: str,
+    sess: dict,
+) -> dict:
     with pi_lock:
+        pi_state["pi_last_seen"] = time.time()
         if pi_state["session_id"] == session_id:
+            pi_state["recording_requested"] = False
             pi_state["session_id"] = None
             pi_state["owner_id"] = None
 
@@ -2645,10 +2632,12 @@ async def upload_video(
     )
 
     with sess["lock"]:
+        sess["session_id"] = session_id
         sess["video_name"] = destination.name
         sess["video_path"] = str(destination)
         sess["video_db_id"] = video_db_id
         sess["phase"] = "processing"
+        sess["phase_started_at"] = time.time()
         sess["skip_frames"] = 0
         sess["skip_ignored_ids"] = set()
         sess["event"] = "Video uploaded. Preparing AI analysis..."
@@ -2659,8 +2648,97 @@ async def upload_video(
     return {
         "ok": True,
         "filename": destination.name,
+        "size_mb": size_mb,
         "message": "Video uploaded. AI processing started.",
     }
+
+
+def _unique_upload_destination(prefix_sid: str, safe_name: str) -> tuple[str, Path]:
+    candidate = UPLOAD_DIR / f"{prefix_sid}_{safe_name}"
+    if not candidate.exists() and db.get_video_by_filename(candidate.name) is None:
+        return prefix_sid, candidate
+    extra = uuid.uuid4().hex[:8]
+    new_sid = f"{prefix_sid[:24]}_{extra}"
+    return new_sid, UPLOAD_DIR / f"{new_sid}_{safe_name}"
+
+
+@app.post("/api/upload-stream")
+async def upload_video_stream(
+    request: Request,
+    session_id: str,
+    filename: str = "recording.mp4",
+):
+    raw_sid = re.sub(r"[^a-zA-Z0-9_-]+", "", session_id)[:64] or uuid.uuid4().hex
+    safe_name = Path(filename or "recording.mp4").name
+    safe_sid, destination = _unique_upload_destination(raw_sid, safe_name)
+    owner_id, sess = _prepare_pi_upload_session(safe_sid)
+
+    received_bytes = 0
+    try:
+        with destination.open("wb") as output:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                output.write(chunk)
+                received_bytes += len(chunk)
+                with pi_lock:
+                    pi_state["pi_last_seen"] = time.time()
+        if received_bytes < 1024:
+            raise HTTPException(status_code=400, detail="Uploaded video stream is empty or truncated.")
+    except Exception:
+        destination.unlink(missing_ok=True)
+        with sess["lock"]:
+            if sess["session_id"] == safe_sid and sess["phase"] == "uploading":
+                sess["phase"] = "waiting_upload"
+                sess["event"] = "Upload interrupted. Waiting for Raspberry Pi retry..."
+        raise
+
+    return _finalize_pi_uploaded_video(destination, safe_name, safe_sid, owner_id, sess)
+
+
+@app.post("/api/upload")
+async def upload_video(
+    request: Request,
+    session_id: str = Form(""),
+    file: UploadFile = File(...),
+    title: str = Form(""),
+    guest_id: str = Form(""),
+    owner: str = Form(""),
+):
+    if not session_id.strip():
+        return await upload_web_video(
+            request=request,
+            file=file,
+            title=title,
+            guest_id=guest_id,
+            owner=owner,
+        )
+
+    raw_sid = re.sub(r"[^a-zA-Z0-9_-]+", "", session_id)[:64] or uuid.uuid4().hex
+    safe_name = Path(file.filename or "recording.mp4").name
+    safe_sid, destination = _unique_upload_destination(raw_sid, safe_name)
+    owner_id, sess = _prepare_pi_upload_session(safe_sid)
+
+    try:
+        with destination.open("wb") as output:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                output.write(chunk)
+                with pi_lock:
+                    pi_state["pi_last_seen"] = time.time()
+    except Exception:
+        destination.unlink(missing_ok=True)
+        with sess["lock"]:
+            if sess["session_id"] == safe_sid and sess["phase"] == "uploading":
+                sess["phase"] = "waiting_upload"
+                sess["event"] = "Upload interrupted. Waiting for Raspberry Pi retry..."
+        raise
+    finally:
+        await file.close()
+
+    return _finalize_pi_uploaded_video(destination, safe_name, safe_sid, owner_id, sess)
 
 
 @app.post("/api/upload-video")
@@ -2677,29 +2755,36 @@ async def upload_web_video(
     _check_and_recover_pi_timeouts(sess)
 
     with pi_lock:
-        pi_online = (time.time() - float(pi_state["pi_last_seen"] or 0.0)) < PI_RECORDING_DISCONNECT_SEC
+        pi_actively_recording_for_owner = (
+            bool(pi_state["recording_requested"])
+            and pi_state.get("owner_id") == owner_id
+            and (time.time() - float(pi_state["pi_last_seen"] or 0.0)) < PI_ONLINE_TIMEOUT_SEC
+        )
 
     with sess["lock"]:
-        if pi_online and sess["phase"] in {"recording_starting", "recording", "waiting_upload"}:
+        if pi_actively_recording_for_owner and sess["phase"] in {"recording_starting", "recording"}:
             raise HTTPException(
                 status_code=409,
-                detail="Tài khoản của bạn đang ghi hình trên Raspberry Pi. Hãy nhấn STOP hoặc HỦY PHIÊN trước.",
+                detail="Tài khoản của bạn đang ghi hình trực tiếp trên Raspberry Pi. Hãy nhấn STOP hoặc HỦY PHIÊN trước.",
             )
 
-    # Nếu cùng tài khoản này đang có phiên phân tích/chọn người chơi cũ chưa xong, tự động dừng phiên cũ.
-    _cancel_owner_session(sess, reset_to_idle=False, join_timeout=2.0)
+    # Nếu cùng tài khoản này đang có phiên phân tích/chọn người chơi cũ chưa xong, tự động dừng sạch phiên cũ.
+    _cancel_owner_session(sess, reset_to_idle=False, join_timeout=6.0)
 
     sid = uuid.uuid4().hex
     with sess["lock"]:
         sess["phase"] = "uploading"
+        sess["phase_started_at"] = time.time()
         sess["session_id"] = sid
         sess["video_db_id"] = None
+        sess["error"] = None
         sess["skip_frames"] = 0
         sess["skip_ignored_ids"] = set()
         sess["event"] = "Receiving uploaded video from web browser..."
 
+    raw_label = title.strip() or Path(file.filename or "web_upload").stem
     safe_base = (
-        re.sub(r"[^a-zA-Z0-9_-]+", "_", title.strip())[:40]
+        re.sub(r"[^a-zA-Z0-9_-]+", "_", raw_label)[:40].strip("_")
         or "web_upload"
     )
 
@@ -2709,8 +2794,14 @@ async def upload_web_video(
         or ".mp4"
     )
 
-    filename = f"{safe_base}_{stamp}_{sid[:6]}{suffix}"
+    filename = f"{safe_base}_{stamp}_{sid[:8]}{suffix}"
     save_path = UPLOAD_DIR / filename
+    while save_path.exists() or db.get_video_by_filename(filename) is not None:
+        sid = uuid.uuid4().hex
+        with sess["lock"]:
+            sess["session_id"] = sid
+        filename = f"{safe_base}_{stamp}_{sid[:8]}{suffix}"
+        save_path = UPLOAD_DIR / filename
 
     try:
         with save_path.open("wb") as output:
@@ -3054,4 +3145,5 @@ if __name__ == "__main__":
         host=HOST,
         port=PORT,
         log_level="info",
+        timeout_keep_alive=120,
     )

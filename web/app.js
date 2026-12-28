@@ -1533,9 +1533,48 @@ async function saveProfileChanges(e) {
   renderProfile();
 }
 
+function resetUploadVideoFormState() {
+  const titleInput = document.getElementById('vidTitle');
+  const fileInput = document.getElementById('vidFile');
+  const statusEl = document.getElementById('uploadVideoStatus');
+  const submitBtn = document.getElementById('uploadVideoSubmitBtn');
+
+  if (fileInput) fileInput.value = '';
+  if (titleInput) titleInput.value = '';
+  if (statusEl) {
+    statusEl.className = 'alert hidden';
+    statusEl.textContent = '';
+  }
+  if (submitBtn) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Tải lên & Phân tích AI';
+  }
+}
+
 function openUploadVideoModal() {
+  resetUploadVideoFormState();
+  const fileInput = document.getElementById('vidFile');
+  if (fileInput && !fileInput.dataset.sameFileReady) {
+    fileInput.dataset.sameFileReady = '1';
+    fileInput.addEventListener('click', () => {
+      fileInput.value = '';
+    });
+    fileInput.addEventListener('change', () => {
+      const titleInput = document.getElementById('vidTitle');
+      const f = fileInput.files && fileInput.files[0];
+      if (f && titleInput && !titleInput.value.trim()) {
+        titleInput.value = f.name.replace(/\.[^/.]+$/, '');
+      }
+    });
+  }
   document.getElementById('uploadVideoModal').classList.remove('hidden');
 }
+
+window.addEventListener('pageshow', () => {
+  if (document.getElementById('uploadVideoModal')) {
+    resetUploadVideoFormState();
+  }
+});
 
 async function handleAddVideo(e) {
   e.preventDefault();
@@ -1565,17 +1604,32 @@ async function handleAddVideo(e) {
     }
     formData.append('file', file);
 
-    const res = await fetch(apiUrl('/api/upload-video'), {
-      method: 'POST',
-      credentials: API_BASE ? 'omit' : 'same-origin',
-      headers: getApiHeaders(),
-      body: formData
+    await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', apiUrl('/api/upload-video'), true);
+      xhr.withCredentials = !API_BASE;
+      const headers = getApiHeaders();
+      Object.keys(headers).forEach((k) => xhr.setRequestHeader(k, headers[k]));
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && statusEl) {
+          const pct = Math.round((ev.loaded / ev.total) * 100);
+          statusEl.textContent = `Đang gửi video lên máy chủ AI... ${pct}%`;
+        }
+      };
+      xhr.onload = () => {
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          reject(new Error(data.detail || `HTTP ${xhr.status}`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Mất kết nối mạng trong lúc tải video lên.'));
+      xhr.send(formData);
     });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      throw new Error(data.detail || `HTTP ${res.status}`);
-    }
 
+    resetUploadVideoFormState();
     window.location.href = 'index.html';
   } catch (err) {
     if (statusEl) {

@@ -35,10 +35,10 @@ import requests
 # 1. CONFIG
 # ============================================================
 
-DEFAULT_SERVER = "10.208.138.13"
+DEFAULT_SERVER = "192.168.10.180"
 SERVER_PORT = 8000
 
-UPLOAD_MAX_RETRIES = 3
+UPLOAD_MAX_RETRIES = 8
 UPLOAD_RETRY_DELAY = 5
 
 CONNECT_TIMEOUT = 20
@@ -57,10 +57,15 @@ def normalize_server(server):
 
     server = server.strip().rstrip("/")
 
-    if server.startswith("http://") or server.startswith("https://"):
-        return server
+    if not (server.startswith("http://") or server.startswith("https://")):
+        server = f"http://{server}"
 
-    return f"http://{server}"
+    if server.startswith("http://"):
+        host_part = server[len("http://"):].split("/", 1)[0]
+        if ":" not in host_part:
+            server = f"http://{host_part}:{SERVER_PORT}"
+
+    return server
 
 
 # ============================================================
@@ -162,19 +167,71 @@ def validate_video(video_path):
 # 4. UPLOAD VIDEO
 # ============================================================
 
-def upload_video(base_url, video_path, session_id):
+def _pending_queue_file(save_dir):
+    return Path(save_dir) / "pending_uploads.json"
+
+
+def enqueue_pending_upload(save_dir, video_path, session_id):
+    import json
+    qfile = _pending_queue_file(save_dir)
+    items = []
+    if qfile.exists():
+        try:
+            items = json.loads(qfile.read_text(encoding="utf-8"))
+        except Exception:
+            items = []
+    entry = {"session_id": str(session_id), "video_path": str(video_path)}
+    if not any(x.get("video_path") == entry["video_path"] for x in items):
+        items.append(entry)
+        qfile.write_text(json.dumps(items, indent=2), encoding="utf-8")
+        print(f"[QUEUE] Saved offline video for auto-retry when Wi-Fi returns: {video_path.name}")
+
+
+def flush_pending_uploads(base_url, save_dir):
+    import json
+    qfile = _pending_queue_file(save_dir)
+    if not qfile.exists():
+        return
+    try:
+        items = json.loads(qfile.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not items:
+        return
+
+    remaining = []
+    for idx, item in enumerate(items):
+        vpath = Path(item.get("video_path", ""))
+        sid = item.get("session_id", "")
+        if not vpath.exists() or not sid:
+            continue
+        print(f"[QUEUE] Retrying queued offline video: {vpath.name}")
+        if not upload_video(base_url, vpath, sid, max_retries=2):
+            remaining.append(item)
+            remaining.extend(items[idx + 1:])
+            break
+
+    if remaining:
+        qfile.write_text(json.dumps(remaining, indent=2), encoding="utf-8")
+    else:
+        qfile.unlink(missing_ok=True)
+
+
+def upload_video(base_url, video_path, session_id, max_retries=UPLOAD_MAX_RETRIES):
 
     if not validate_video(video_path):
         return False
 
-    upload_url = base_url + "/api/upload"
+    stream_url = base_url + "/api/upload-stream"
+    legacy_url = base_url + "/api/upload"
+    file_size = video_path.stat().st_size
 
-    for attempt in range(1, UPLOAD_MAX_RETRIES + 1):
+    for attempt in range(1, max_retries + 1):
 
         print("")
         print("=" * 55)
-        print(f"[UPLOAD] Attempt {attempt}/{UPLOAD_MAX_RETRIES}")
-        print("[UPLOAD] Server:", upload_url)
+        print(f"[UPLOAD] Attempt {attempt}/{max_retries} (Disk Stream, {file_size / (1024 * 1024):.1f} MB)")
+        print("[UPLOAD] Server:", stream_url)
         print("[UPLOAD] Video:", video_path.name)
         print("=" * 55)
 
@@ -183,25 +240,30 @@ def upload_video(base_url, video_path, session_id):
             with video_path.open("rb") as video_file:
 
                 response = requests.post(
-                    upload_url,
-
-                    data={
-                        "session_id": session_id
+                    stream_url,
+                    params={
+                        "session_id": session_id,
+                        "filename": video_path.name,
                     },
-
-                    files={
-                        "file": (
-                            video_path.name,
-                            video_file,
-                            "video/mp4"
-                        )
+                    data=video_file,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(file_size),
                     },
-
                     timeout=(
                         CONNECT_TIMEOUT,
-                        UPLOAD_READ_TIMEOUT
-                    )
+                        UPLOAD_READ_TIMEOUT,
+                    ),
                 )
+
+            if response.status_code == 404:
+                with video_path.open("rb") as video_file:
+                    response = requests.post(
+                        legacy_url,
+                        data={"session_id": session_id},
+                        files={"file": (video_path.name, video_file, "video/mp4")},
+                        timeout=(CONNECT_TIMEOUT, UPLOAD_READ_TIMEOUT),
+                    )
 
             print("[UPLOAD] HTTP status:", response.status_code)
 
@@ -228,31 +290,19 @@ def upload_video(base_url, video_path, session_id):
 
             print("[UPLOAD] HTTP ERROR:", exc)
 
-            if status == 409:
-
-                print(
-                    "[UPLOAD] HTTP 409. The server may already "
-                    "have accepted this session. Check server logs."
-                )
-
-                return False
-
-            if status is not None and 400 <= status < 500:
+            if status is not None and 400 <= status < 500 and status not in (408, 409, 429):
                 return False
 
         except requests.exceptions.RequestException as exc:
 
             print("[UPLOAD] CONNECTION ERROR:", exc)
 
-        if attempt < UPLOAD_MAX_RETRIES:
+        if attempt < max_retries:
+            wait_sec = min(30, UPLOAD_RETRY_DELAY * attempt)
+            print(f"[UPLOAD] Waiting {wait_sec} seconds before retry...")
+            time.sleep(wait_sec)
 
-            print(
-                f"[UPLOAD] Waiting {UPLOAD_RETRY_DELAY} seconds..."
-            )
-
-            time.sleep(UPLOAD_RETRY_DELAY)
-
-    print("[UPLOAD] ALL RETRIES FAILED.")
+    print("[UPLOAD] ALL IMMEDIATE RETRIES FAILED.")
     print("[UPLOAD] Local video preserved:", video_path)
 
     return False
@@ -585,12 +635,11 @@ def start_ffmpeg_recording(
         command += [
             "-preset", "ultrafast",
             "-tune", "zerolatency",
-            "-crf", "23",
+            "-crf", "25",
         ]
 
     command += [
         "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
         str(video_path),
     ]
 
@@ -671,7 +720,7 @@ def stop_ffmpeg_recording(process, log_file):
 
         try:
 
-            return_code = process.wait(timeout=60)
+            return_code = process.wait(timeout=120)
 
         except subprocess.TimeoutExpired:
 
@@ -884,6 +933,9 @@ def main():
                 requested = bool(command.get("record"))
                 requested_session = command.get("session_id")
 
+                if not recording and not requested:
+                    flush_pending_uploads(base_url, save_dir)
+
                 # ========================================
                 # START
                 # ========================================
@@ -999,9 +1051,14 @@ def main():
 
                         else:
 
+                            enqueue_pending_upload(
+                                save_dir,
+                                video_path,
+                                current_session
+                            )
                             print(
-                                "[SESSION] Upload failed. "
-                                "Local video has been preserved."
+                                "[SESSION] Upload failed for now. "
+                                "Queued for automatic upload when Wi-Fi recovers."
                             )
 
                     else:
